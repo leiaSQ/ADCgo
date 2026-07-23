@@ -54,5 +54,5 @@ echo "#end<nvcc>"
 
 # -v so a SKIP (too few devices / not peered) is visible rather than passing silently.
 echo "#begin<gotest>"
-go test -tags cuda -v -run 'TestSatelliteMatFreePerDeviceParity' ./internal/adc/dip/
+go test -tags cuda -v -run 'TestSatelliteMatFreePerDeviceParity|TestSatBatchedPerDeviceParity' ./internal/adc/dip/
 echo "#end<gotest>"
