@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.1.2 — multicore CPU operator apply
+
+- The CPU backend applied a stored operator one block at a time, so a solve used little more than
+  one core whatever `GOMAXPROCS` said (2.2x on 16 threads for a 115-orbital DIP). The blocks of a
+  batch are now shared out over `GOMAXPROCS` workers; results are bit for bit unchanged.
+- Build with `-tags openblas` for the other factor: about 5x per core over the pure-Go BLAS on this
+  apply. Such a build now also answers to `-backend openblas`.
+- CPU backend fixes: empty blocks and empty panel ranges no longer panic, a view cannot be sliced
+  past its own length, the batch planner refuses blocks whose output rows overlap, and the
+  OpenBLAS eigensolver hands matrices of order 32767 and above to the pure-Go one.
+
 ## v0.1.1 — GPU validation script fix
 
 No solver changes. `scripts/slurm/gpu_tests.sbatch` failed on clusters whose compiler module ships
