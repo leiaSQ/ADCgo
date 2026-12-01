@@ -179,6 +179,9 @@ and are selected with `-backend`.
 sbatch --gres=gpu:2 scripts/slurm/gpu_tests.sbatch      # validate a CUDA build on real GPUs
 ```
 
+If the `openblas` link stops on undefined LAPACK symbols from LAPACKE (`dlatms_` and the like), its
+LAPACK libraries are outside the linker's search path: add `CGO_LDFLAGS="-Wl,-rpath-link,<their dir>"`.
+
 `go build -tags cuda` alone does **not** rebuild the `.cu` kernels; it links whatever
 `backend/*.o` exist. `scripts/build_cuda.sh` does both. `-backend auto` measures each available
 backend once and picks the fastest per sector.
