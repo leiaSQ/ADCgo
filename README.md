@@ -422,6 +422,9 @@ HSA_OVERRIDE_GFX_VERSION=11.0.0 \
 ./adcgo-cuda -fcidump testdata/h2o.fcidump -dip -backend cuda -sym all
 ```
 
+If the `openblas` link stops on undefined LAPACK symbols from LAPACKE (`dlatms_` and the like), its
+LAPACK libraries are outside the linker's search path: add `CGO_LDFLAGS="-Wl,-rpath-link,<their dir>"`.
+
 `go build -tags cuda` alone does **not** rebuild the `.cu` kernels; it links whatever
 `backend/*.o` are on disk. Run the build script after editing a kernel. Cluster specifics
 (modules, GPU models, SLURM): [`scripts/helix/HELIX.md`](scripts/helix/HELIX.md).
