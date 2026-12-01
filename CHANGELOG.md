@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.1.3 — OpenMP OpenBLAS fix
+
+- A `-tags openblas` build of v0.1.2 linked against an OpenMP-threaded OpenBLAS (the
+  `libopenblas-openmp` package of Debian and Ubuntu) died with a segmentation fault in `dgemm`.
+  Such a library takes its thread count from the calling thread and ignores
+  `openblas_set_num_threads`, so every worker ran a full thread team. Each worker now sets its
+  own thread to one.
+- The pure-Go build and builds against a pthreads OpenBLAS are unchanged.
+
 ## v0.1.2 — multicore CPU operator apply
 
 - The CPU backend applied a stored operator one block at a time, so a solve used little more than
