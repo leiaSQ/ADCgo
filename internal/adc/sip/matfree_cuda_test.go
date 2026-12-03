@@ -1,4 +1,4 @@
-//go:build cuda
+//go:build hip || cuda
 
 package sip
 
@@ -13,6 +13,17 @@ import (
 	"github.com/leiaSQ/goHPC/backend"
 )
 
+// gpuName is the device backend this build carries: "cuda", or "hip" on a ROCm build, where
+// the same kernels run after HIPIFY's translation.
+var gpuName = func() string {
+	for _, name := range backend.Available() {
+		if name == "cuda" || name == "hip" {
+			return name
+		}
+	}
+	return "cuda"
+}()
+
 // TestWert2MatFreeDeviceParity validates the CUDA matrix-free 2h1p×3h2p coupling kernel
 // (adc4_kernels.cu) against the dense BuildMatrix on real NVIDIA hardware: the device
 // ApplyFull with -matfree on must reproduce the dense operator column-by-column. Skips
@@ -20,9 +31,9 @@ import (
 // c22 (satBlock2_4) has no device kernel yet, so it stays dense on the GPU — this test
 // isolates the wert2 device path.
 func TestWert2MatFreeDeviceParity(t *testing.T) {
-	be, err := backend.New("cuda")
+	be, err := backend.New(gpuName)
 	if err != nil {
-		t.Skipf("no cuda backend/device: %v", err)
+		t.Skipf("no %s backend/device: %v", gpuName, err)
 	}
 	path := filepath.Join("..", "..", "..", "testdata", "h2o.fcidump")
 	d, err := fcidump.ReadFile(path)
@@ -88,9 +99,9 @@ func TestWert2MatFreeDeviceParity(t *testing.T) {
 // column. This is the production SIP-ADC(3) path — the dense satBlock is terabytes, so the GPU
 // c22 kernel is what makes the full active space tractable. Skips when no CUDA device present.
 func TestC22MatFreeO3DeviceParity(t *testing.T) {
-	be, err := backend.New("cuda")
+	be, err := backend.New(gpuName)
 	if err != nil {
-		t.Skipf("no cuda backend/device: %v", err)
+		t.Skipf("no %s backend/device: %v", gpuName, err)
 	}
 	path := filepath.Join("..", "..", "..", "testdata", "h2o.fcidump")
 	d, err := fcidump.ReadFile(path)

@@ -210,7 +210,7 @@ the reference and the machinery can change without touching it:
 | Matrix elements | `dip/singlet.go`, `triplet.go`, `blocks.go`; `sip/elements*.go`, `kopp3.go` | changing the physics |
 | Block assembly (dense, per block) | `dip/matvec.go`, `sip/matvec*.go` | adding a new block |
 | Matrix-free apply (recompute each mat-vec) | `dip/matfree*.go`, `sip/matfree*.go` | a block too large to store; `-matfree` |
-| GPU kernels | `backend/*.cu`, `backend/cuda_kernels.go` | only for the matrix-free device path |
+| GPU kernels | `devkern/*.cu`, `devkern/kernels_gpu.go`; goHPC `backend/*.cu` | only for the matrix-free device path |
 | Multi-GPU | `backend/distributed.go`, `dip/matfree_dist.go` | see [docs/backend_matvec.md](../docs/backend_matvec.md) |
 
 The matrix-free and GPU paths have parity tests (`*Parity`, `*Gate`) against the assembled

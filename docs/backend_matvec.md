@@ -135,12 +135,13 @@ and the only thing available when peer access is missing.
 | row-band derivation: straddling / empty / seam, tiling invariant | `dip/matfree_dist_test.go` | none |
 | satellite matrix-free == dense, incl. distributed composition | `dip/matfree_test.go` | none (gonum subs) |
 | per-scalar form == dense blocks (pins the kernel's design) | `dip/satscalar` tests | none |
-| single-device kernel parity | `dip/matfree_cuda_test.go`, `sip/matfree_cuda_test.go` | 1 GPU |
+| single-device kernel parity | `dip/matfree_device_test.go`, `sip/matfree_cuda_test.go` | 1 GPU |
 | per-device parity == dense **and** == host path, bit-exact | `dip/matfree_device_test.go` | ≥4 peered GPUs |
 
 The host-side tests are the source of truth for the physics; the on-hardware tests fix only the
-CUDA transcription. Build the kernels before any `-tags cuda` run — `cuda_kernels.go` links
-**both** `adc4_kernels.o` and `adc2dip_kernels.o`, and omitting either fails the link:
+CUDA transcription. Build the kernels before any `-tags cuda` run — `devkern/kernels_gpu.go` links
+**both** `adc4_kernels.o` and `adc2dip_kernels.o`, and omitting either fails the link (a `-tags hip`
+run links their HIPIFY-translated twins, built by `scripts/gpu/hip_kernels.sh`):
 
 ```
 scripts/helix/build_adcgo_cuda_helix     # nvcc both .cu, then go build -tags cuda

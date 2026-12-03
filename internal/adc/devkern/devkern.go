@@ -3,11 +3,12 @@
 // the large coupling and satellite blocks never occupy VRAM.
 //
 // The kernels are ADCgo's and are compiled and linked here (adc4_kernels.cu,
-// adc2dip_kernels.cu; kernels_cuda.go). What runs them is goHPC's backend: a launcher is
-// handed to backend.DeviceAccess, which calls it on the thread that owns the device and
-// gives out the device pointers behind the resident panels. On a build without the cuda
-// tag the functions exist and panic; nothing reaches them, because no backend of such a
-// build implements DeviceAccess.
+// adc2dip_kernels.cu; kernels_gpu.go): by nvcc for the cuda build, and for the hip build
+// by hipcc from AMD HIPIFY's translation of the same two files. What runs them is goHPC's
+// backend: a launcher is handed to backend.DeviceAccess, which calls it on the thread
+// that owns the device and gives out the device pointers behind the resident panels. On a
+// build with neither tag the functions exist and panic; nothing reaches them, because no
+// backend of such a build implements DeviceAccess.
 package devkern
 
 import (

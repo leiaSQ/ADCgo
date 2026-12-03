@@ -123,17 +123,19 @@ Code written against raw IB verbs or UCX-specific calls would be IB-locked and w
 (Cray MPICH would port too — the option that does not is "go lower for performance", which the
 ~1100x headroom already rules out.)
 
-### The gap: kernels
+### Kernels: translated, not yet tuned
 
-`cuda_kernels.go` is `//go:build cuda` only. The 834 lines in `adc2dip_kernels.cu` +
-`adc4_kernels.cu` (`dip_sat_apply`, `dip_fill_sat`, `wert2_apply`, `c22_apply`) have no HIP twin.
+The four device kernels (`adc2dip_kernels.cu`, `adc4_kernels.cu` here; `tensor_kernels.cu`,
+`bandeig_kernels.cu` in goHPC) have one source, the CUDA one. The hip build translates it with
+AMD's `hipify-perl` at build time and compiles the result with `hipcc`
+(`scripts/gpu/hip_kernels.sh`), so `DeviceAccess`, `TensorKernels` and `BandEigKernels` exist on
+the hip backend and the matrix-free device paths are the same code on both vendors.
 
-- Consequence today: `PartKernels` returns false -> `perDeviceSatelliteOK` fails -> the satellite
-  falls through to `newSatelliteMatFreeDistributed`, the host gather-apply-scatter path (~137 GB
-  each way). **Correct, but production-useless.** That is the current AMD story.
-- hipify handles most of the translation mechanically. Tuning is not mechanical: CDNA has 64-wide
-  wavefronts and a different LDS budget, so the uncoalesced integral gather needs re-tuning
-  regardless.
+- The kernels are compiled with `-ffp-contract=off`: under clang the `__d*_rn` intrinsics the
+  band-eigensolver replay uses to forbid FMA contraction are the plain operators.
+- Tuning is not mechanical and has not been done: block sizes are the NVIDIA ones. CDNA has
+  64-wide wavefronts and a different LDS budget, so the uncoalesced integral gather needs
+  re-tuning regardless.
 
 ### APUs (MI300A) change the design in our favour
 

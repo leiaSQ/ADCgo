@@ -1,10 +1,10 @@
-//go:build !cuda || hip
+//go:build !cuda && !hip
 
 package devkern
 
 import "github.com/leiaSQ/goHPC/backend"
 
-const noCuda = "devkern: built without the cuda tag; a backend.DeviceAccess cannot exist in this build"
+const noCuda = "devkern: built without the cuda or hip tag; a backend.DeviceAccess cannot exist in this build"
 
 // SetCoeff1 uploads the flattened [3][13][30] spin table to constant memory (once).
 func SetCoeff1(backend.DeviceAccess, []float64) { panic(noCuda) }

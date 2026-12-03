@@ -19,6 +19,17 @@ import (
 	"github.com/leiaSQ/goHPC/backend"
 )
 
+// gpuName is the device backend this build carries: "cuda", or "hip" on a ROCm build, where
+// the same kernels run after HIPIFY's translation.
+var gpuName = func() string {
+	for _, name := range backend.Available() {
+		if name == "cuda" || name == "hip" {
+			return name
+		}
+	}
+	return "cuda"
+}()
+
 // sigma_generated_test.go (hand-written; survives regeneration): the generated σ-build
 // against the generated per-element evaluators. Elem.BuildDense is checked against
 // adcgen's fully expanded expressions (fidelity_test.go) and against package dip
@@ -256,9 +267,9 @@ func TestSigmaSpinProjectedMatchesDipPackage(t *testing.T) {
 // engine — block apply at several panel widths, the diagonal, the satellite-only apply,
 // the spin-projected apply and a restricted space.
 func TestSigmaDeviceParity(t *testing.T) {
-	dev, err := backend.New("cuda")
+	dev, err := backend.New(gpuName)
 	if err != nil {
-		t.Skipf("no cuda backend/device: %v", err)
+		t.Skipf("no %s backend/device: %v", gpuName, err)
 	}
 	host := backend.Gonum{}
 	rng := rand.New(rand.NewPCG(21, 22))
@@ -294,7 +305,7 @@ func TestSigmaDeviceParity(t *testing.T) {
 				t.Fatal(err)
 			}
 			if do.Staged() {
-				t.Fatal("the cuda backend runs staged: its TensorKernels were not picked up")
+				t.Fatal("the device backend runs staged: its TensorKernels were not picked up")
 			}
 			n := s.Size()
 			for _, b := range []int{1, 7} {
@@ -406,9 +417,9 @@ func TestSigmaPartitionedMatchesHost(t *testing.T) {
 // TestSigmaPartitionedDeviceParity is TestSigmaPartitionedMatchesHost on real devices:
 // every visible CUDA device a partition, band copies over peer access where available.
 func TestSigmaPartitionedDeviceParity(t *testing.T) {
-	subs, err := backend.NewAll("cuda", 0)
+	subs, err := backend.NewAll(gpuName, 0)
 	if err != nil || len(subs) < 2 {
-		t.Skipf("needs two or more cuda devices (%d, %v)", len(subs), err)
+		t.Skipf("needs two or more devices (%d, %v)", len(subs), err)
 	}
 	sys := loadSigmaSystem(t, "testdata", "h2o.fcidump")
 	sp, err := khci.NewSpace(khci.Options{K: 2, NOcc: sys.nocc, NVir: sys.nvir, TwoMs: 0, MaxClass: 3})

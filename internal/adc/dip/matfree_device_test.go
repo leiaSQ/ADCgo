@@ -1,4 +1,4 @@
-//go:build cuda
+//go:build hip || cuda
 
 package dip
 
@@ -15,6 +15,17 @@ import (
 	"github.com/leiaSQ/goHPC/backend"
 )
 
+// gpuName is the device backend this build carries: "cuda", or "hip" on a ROCm build, where
+// the same kernels run after HIPIFY's translation.
+var gpuName = func() string {
+	for _, name := range backend.Available() {
+		if name == "cuda" || name == "hip" {
+			return name
+		}
+	}
+	return "cuda"
+}()
+
 // TestSatelliteMatFreeDeviceParity validates the CUDA DIP 3h1p↔3h1p satellite kernel
 // (backend/adc2dip_kernels.cu) against the dense operator on real NVIDIA hardware: a cuda
 // Matrix with -matfree on must reproduce the dense (host) operator for both ApplyFull and a
@@ -22,9 +33,9 @@ import (
 // device is present. The host tests already pin the physics (TestSatelliteScalarMatchesDense,
 // TestSatelliteScalarApplyEqualsDense); this isolates the C transcription + the device marshal.
 func TestSatelliteMatFreeDeviceParity(t *testing.T) {
-	dev, err := backend.New("cuda")
+	dev, err := backend.New(gpuName)
 	if err != nil {
-		t.Skipf("no cuda backend/device: %v", err)
+		t.Skipf("no %s backend/device: %v", gpuName, err)
 	}
 	d, err := fcidump.ReadFile("../../../testdata/h2o.fcidump")
 	if err != nil {
@@ -48,7 +59,7 @@ func TestSatelliteMatFreeDeviceParity(t *testing.T) {
 			free := New(sp, ints, eps, dev)
 			free.SetMatFree(matfree.On, 0)
 			if !free.matFreeSatellite() {
-				t.Fatalf("spin=%v sym=%d: matFreeSatellite() false on cuda backend", spin, sym)
+				t.Fatalf("spin=%v sym=%d: matFreeSatellite() false on the device backend", spin, sym)
 			}
 
 			// ApplyFull, single vector.
@@ -60,7 +71,7 @@ func TestSatelliteMatFreeDeviceParity(t *testing.T) {
 			dense.ApplyFull(wantV, host.Upload(x))
 			gotV := dev.Alloc(n)
 			free.ApplyFull(gotV, dev.Upload(x))
-			assertClose(t, spin, sym, "cuda ApplyFull", host.Download(wantV), dev.Download(gotV))
+			assertClose(t, spin, sym, gpuName+" ApplyFull", host.Download(wantV), dev.Download(gotV))
 
 			// ApplyBlock, a 4-column panel.
 			const b = 4
@@ -72,7 +83,7 @@ func TestSatelliteMatFreeDeviceParity(t *testing.T) {
 			dense.ApplyBlock(wantB, backend.BlockView{V: host.Upload(panel), Rows: n, Cols: b, Ld: n})
 			gotB := backend.BlockView{V: dev.Alloc(n * b), Rows: n, Cols: b, Ld: n}
 			free.ApplyBlock(gotB, backend.BlockView{V: dev.Upload(panel), Rows: n, Cols: b, Ld: n})
-			assertClose(t, spin, sym, "cuda ApplyBlock", host.Download(wantB.V), dev.Download(gotB.V))
+			assertClose(t, spin, sym, gpuName+" ApplyBlock", host.Download(wantB.V), dev.Download(gotB.V))
 
 			free.Release()
 			tested++
@@ -93,13 +104,13 @@ func TestSatelliteMatFreeDeviceParity(t *testing.T) {
 // would give up. The kernel calls the same d_jii_s/d_jii_t as dip_sat_apply, so a mismatch here
 // is a marshaling/indexing bug (SoA offsets, row-major layout, orientation), not physics.
 func TestJIIFillDeviceMatchesHost(t *testing.T) {
-	be, err := backend.New("cuda")
+	be, err := backend.New(gpuName)
 	if err != nil {
-		t.Skipf("no cuda backend/device: %v", err)
+		t.Skipf("no %s backend/device: %v", gpuName, err)
 	}
 	dk, ok := be.(backend.DeviceAccess)
 	if !ok {
-		t.Skip("cuda backend does not expose DeviceAccess")
+		t.Skip("the device backend does not expose DeviceAccess")
 	}
 
 	h2oSectors(t, func(spin Spin, sym int, sp *Space, ints *integrals.Store, eps []float64, host backend.Backend) {
@@ -181,12 +192,12 @@ func TestJIIFillDeviceMatchesHost(t *testing.T) {
 // Wants >= 4 peered devices: at 2 the ownership split is nearly trivial.
 func TestSatBatchedPerDeviceParity(t *testing.T) {
 	const minDev = 4
-	if c := backend.DeviceCount("cuda"); c < minDev {
-		t.Skipf("need >= %d cuda devices, have %d", minDev, c)
+	if c := backend.DeviceCount(gpuName); c < minDev {
+		t.Skipf("need >= %d devices, have %d", minDev, c)
 	}
-	subs, err := backend.NewAll("cuda", minDev)
+	subs, err := backend.NewAll(gpuName, minDev)
 	if err != nil {
-		t.Skipf("no cuda devices: %v", err)
+		t.Skipf("no %s devices: %v", gpuName, err)
 	}
 	rng := rand.New(rand.NewSource(505))
 
@@ -208,7 +219,7 @@ func TestSatBatchedPerDeviceParity(t *testing.T) {
 		}
 		pd, ok := dist.(backend.PartitionedDevices)
 		if !ok || !perDeviceSatelliteOK(pd) {
-			t.Skip("cuda sub-backends not fully peered; batched per-device path unavailable")
+			t.Skip("sub-backends not fully peered; batched per-device path unavailable")
 		}
 
 		const b = 3
@@ -258,13 +269,13 @@ func TestSatBatchedPerDeviceParity(t *testing.T) {
 // plus batched GEMM — against the host loop applier on the same panel. Reassociation differs
 // (cuBLAS sums within a block in its own order), so the bar is relative, not bitwise.
 func TestJIIMatFreeBatchedDeviceParity(t *testing.T) {
-	be, err := backend.New("cuda")
+	be, err := backend.New(gpuName)
 	if err != nil {
-		t.Skipf("no cuda backend/device: %v", err)
+		t.Skipf("no %s backend/device: %v", gpuName, err)
 	}
 	dk, ok := be.(backend.DeviceAccess)
 	if !ok {
-		t.Skip("cuda backend does not expose DeviceAccess")
+		t.Skip("the device backend does not expose DeviceAccess")
 	}
 	rng := rand.New(rand.NewSource(303))
 
@@ -352,12 +363,12 @@ func TestJIIMatFreeBatchedDeviceParity(t *testing.T) {
 // boundary bug can hide. Skips otherwise.
 func TestSatelliteMatFreePerDeviceParity(t *testing.T) {
 	const minDev = 4
-	if c := backend.DeviceCount("cuda"); c < minDev {
-		t.Skipf("need >= %d cuda devices for a meaningful partitioning, have %d", minDev, c)
+	if c := backend.DeviceCount(gpuName); c < minDev {
+		t.Skipf("need >= %d devices for a meaningful partitioning, have %d", minDev, c)
 	}
-	subs, err := backend.NewAll("cuda", minDev)
+	subs, err := backend.NewAll(gpuName, minDev)
 	if err != nil {
-		t.Skipf("no cuda devices: %v", err)
+		t.Skipf("no %s devices: %v", gpuName, err)
 	}
 	npartWant := len(subs)
 
@@ -378,7 +389,7 @@ func TestSatelliteMatFreePerDeviceParity(t *testing.T) {
 			t.Fatal("distributed backend does not expose PartitionedDevices")
 		}
 		if !perDeviceSatelliteOK(pd) {
-			t.Skipf("cuda sub-backends are not fully peered; per-device path unavailable")
+			t.Skipf("sub-backends are not fully peered; per-device path unavailable")
 		}
 
 		// Report the band layout: a run where some partition owns no satellite rows, or where
@@ -401,7 +412,7 @@ func TestSatelliteMatFreePerDeviceParity(t *testing.T) {
 		perDev := New(sp, ints, eps, dist)
 		perDev.SetMatFree(matfree.On, 0)
 		if !perDev.matFreeSatellite() {
-			t.Fatalf("spin=%v sym=%d: matFreeSatellite() false on distributed cuda backend", spin, sym)
+			t.Fatalf("spin=%v sym=%d: matFreeSatellite() false on the distributed device backend", spin, sym)
 		}
 
 		// Deflation is real for this backend (panels are sized to the max block width but an

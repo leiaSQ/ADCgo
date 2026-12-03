@@ -15,6 +15,7 @@ __pycache__/
 .idea/
 .vscode/
 internal/adc/devkern/*.o
+internal/adc/devkern/*.hip.cpp
 /.build/
 
 # large local-only inputs: pyridine N K-edge demo (658 MB FCIDUMP), no test reads these

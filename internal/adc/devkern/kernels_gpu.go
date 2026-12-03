@@ -1,19 +1,20 @@
-//go:build cuda && !hip
+//go:build cuda || hip
 
-// kernels_cuda.go -- the launchers of adc4_kernels.cu and adc2dip_kernels.cu, compiled by
-// nvcc into objects beside this file and linked here. They must be built before
-// `go build -tags cuda`:
+// kernels_gpu.go -- the launchers of adc4_kernels.cu and adc2dip_kernels.cu, linked here.
 //
-//go:generate nvcc -O3 -std=c++14 -c adc4_kernels.cu -o adc4_kernels.o
-//go:generate nvcc -O3 -std=c++14 -c adc2dip_kernels.cu -o adc2dip_kernels.o
+// The kernels have one source, the CUDA one. The cuda build links the objects nvcc makes
+// of it; the hip build links what hipcc makes of AMD HIPIFY's translation
+// (<name>.hip.cpp, generated at build time and never edited). Either way the objects must
+// exist before `go build`, with goHPC's own two:
 //
-// (scripts/helix/build_adcgo_cuda_helix does it, with goHPC's own two.) See
-// docs/adc4_matfree_gpu.md.
+//	. scripts/gpu/cuda_kernels.sh && adcgo_cuda_kernels    # nvcc:               <name>.o
+//	. scripts/gpu/hip_kernels.sh && adcgo_hip_kernels      # hipify-perl, hipcc: <name>.hip.o
 
 package devkern
 
 /*
-#cgo LDFLAGS: ${SRCDIR}/adc4_kernels.o ${SRCDIR}/adc2dip_kernels.o -L/usr/local/cuda/lib64 -lcudart -lstdc++
+#cgo cuda,!hip LDFLAGS: ${SRCDIR}/adc4_kernels.o ${SRCDIR}/adc2dip_kernels.o -L/usr/local/cuda/lib64 -lcudart -lstdc++
+#cgo hip LDFLAGS: ${SRCDIR}/adc4_kernels.hip.o ${SRCDIR}/adc2dip_kernels.hip.o -L/opt/rocm/lib -lamdhip64 -lstdc++
 
 // Launchers defined in adc4_kernels.cu (extern "C").
 int adc4_set_coeff1(const double* h_coeff1);
@@ -104,7 +105,7 @@ func DipSatApply(dev backend.DeviceAccess, a DipSatArgs) {
 // scratch and returns one DeviceMat handle per slot, pointing into it.
 //
 // The scratch is the backend's (DeviceAccess.Scratch): grown on demand and reused across
-// applies, because this runs once per mat-vec and a cudaMalloc/cudaFree pair per call
+// applies, because this runs once per mat-vec and a device malloc/free pair per call
 // would put allocator churn on the hot path. Handles are invalidated by the next call,
 // which is why the caller consumes them immediately via GemmMatBatched.
 func DipSatFillJII(dev backend.DeviceAccess, a DipFillJIIArgs) []backend.DeviceMat {

@@ -8,14 +8,25 @@ import (
 	"github.com/leiaSQ/goHPC/backend"
 )
 
+// gpuName is the device backend this build carries: "cuda", or "hip" on a ROCm build, where
+// the same kernels run after HIPIFY's translation.
+var gpuName = func() string {
+	for _, name := range backend.Available() {
+		if name == "cuda" || name == "hip" {
+			return name
+		}
+	}
+	return "cuda"
+}()
+
 func TestDeviceKernelsMatchNaive(t *testing.T) {
-	dev, err := backend.New("cuda")
+	dev, err := backend.New(gpuName)
 	if err != nil {
-		t.Skipf("no cuda backend/device: %v", err)
+		t.Skipf("no %s backend/device: %v", gpuName, err)
 	}
 	tk, ok := dev.(backend.TensorKernels)
 	if !ok {
-		t.Fatalf("cuda backend %T does not implement backend.TensorKernels", dev)
+		t.Fatalf("%s backend %T does not implement backend.TensorKernels", gpuName, dev)
 	}
 	e := &engine{be: dev, k: deviceKernels{tk}}
 	rng := rand.New(rand.NewPCG(9, 10))
