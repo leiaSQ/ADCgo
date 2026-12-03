@@ -447,7 +447,7 @@ int adc2_dip_fill_sat(int nslot, int spin, int norb, int parts, int maxElems,
     // tolerated elsewhere without being cleared (EnablePeerAccess treats
     // cudaErrorPeerAccessAlreadyEnabled, 704, as benign) — without this reset the next launcher
     // to look would report that stale status as its own launch failure.
-    cudaGetLastError();
+    (void)cudaGetLastError();
     dip_fill_sat<<<grid, T>>>(nslot, spin, norb, parts, kind,
                               rowO0, rowO1, rowO2, colO0, colO1, colO2,
                               rowVOff, rowNv, colVOff, colNv, bufOff, virs,
@@ -483,7 +483,7 @@ int adc2_dip_sat_apply(int nsat, int njii, int nijk, int b, int ldIn, int ldOut,
     // tolerated elsewhere without being cleared (EnablePeerAccess treats
     // cudaErrorPeerAccessAlreadyEnabled, 704, as benign) — without this reset the next launcher
     // to look would report that stale status as its own launch failure.
-    cudaGetLastError();
+    (void)cudaGetLastError();
     dip_sat_apply<<<(rows + T - 1) / T, T>>>(nsat, njii, nijk, b, ldIn, ldOut, mainOff, norb, parts, spin,
                                              rowLo, rowHi, outRowOff,
                                              rw, jg, ig, eri, eps, osym, xin, yout);

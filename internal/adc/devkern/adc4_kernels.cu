@@ -307,7 +307,7 @@ int adc4_c22_apply(int n2, int b, int ldIn, int ldOut, int mainOff, int norb, in
     // tolerated elsewhere without being cleared (EnablePeerAccess treats
     // cudaErrorPeerAccessAlreadyEnabled, 704, as benign) — without this reset the next launcher
     // to look would report that stale status as its own launch failure.
-    cudaGetLastError();
+    (void)cudaGetLastError();
     c22_apply<<<(n2 + T - 1) / T, T>>>(n2, b, ldIn, ldOut, mainOff, norb, nocc,
                                        K, L, Vir, Typ, eri, eps, xin, yout);
     return (int)cudaGetLastError();
@@ -330,7 +330,7 @@ int adc4_wert2_apply(int n2, int n3, int b, int ldIn, int ldOut, int mainOff, in
     // tolerated elsewhere without being cleared (EnablePeerAccess treats
     // cudaErrorPeerAccessAlreadyEnabled, 704, as benign) — without this reset the next launcher
     // to look would report that stale status as its own launch failure.
-    cudaGetLastError();
+    (void)cudaGetLastError();
     wert2_fwd<<<(n2 + T - 1) / T, T>>>(n2, n3, b, ldIn, ldOut, mainOff, off3, norb, nocc, rw, cl,
                                        xin, yout, eri);
     wert2_trans<<<(n3 + T - 1) / T, T>>>(n2, n3, b, ldIn, ldOut, mainOff, off3, norb, nocc, rw, cl,
