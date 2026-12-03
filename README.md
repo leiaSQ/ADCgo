@@ -417,13 +417,17 @@ at runtime with `-backend`. They use cgo, so they also need a C compiler (`gcc`)
 
 ```sh
 ./adcgo -fcidump testdata/h2o.fcidump -dip -sym all       # openblas build: no -backend needed
-HSA_OVERRIDE_GFX_VERSION=11.0.0 \
-  ./adcgo -fcidump testdata/h2o.fcidump -dip -backend hip -sym 0 -spin singlet
+./adcgo -fcidump testdata/h2o.fcidump -dip -backend hip -sym 0 -spin singlet
 ./adcgo-cuda -fcidump testdata/h2o.fcidump -dip -backend cuda -sym all
 ```
 
 If the `openblas` link stops on undefined LAPACK symbols from LAPACKE (`dlatms_` and the like), its
 LAPACK libraries are outside the linker's search path: add `CGO_LDFLAGS="-Wl,-rpath-link,<their dir>"`.
+
+A HIP kernel loads only on the GPU architecture it was compiled for, as the runtime reports it.
+Under `HSA_OVERRIDE_GFX_VERSION` (once needed for GPUs an older ROCm did not know) that is the
+overridden architecture: build the kernels for it (`GOHPC_HIP_ARCH`), or leave the override off
+where ROCm runs the GPU natively.
 
 `go build -tags cuda` alone does **not** rebuild the `.cu` kernels; it links whatever
 kernel objects are on disk, and `-tags hip` likewise. Run the build script after editing a
@@ -444,7 +448,7 @@ a *single* sector across N GPUs for a whole-band block too large for one device 
 ```sh
 go test ./...          # full validation (slow gates included)
 go test -short ./...   # fast subset
-HSA_OVERRIDE_GFX_VERSION=11.0.0 go test -tags hip ./...   # + GPU cross-backend gates
+go test -tags hip ./...     # + GPU cross-backend gates (cuda likewise)
 ```
 
 Validation is layered: MP2 energy reconstruction (M0); DIP cross-checked against
