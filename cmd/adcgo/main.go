@@ -86,8 +86,8 @@ func main() {
 	coeffThresh := flag.Float64("coeff-thresh", 0.1, "drop leading components with |coeff| below this")
 	blocks := flag.Int("blocks", 100, "block-Lanczos iterations; Krylov subspace = blocks × 2h-space size (theADCcode's 'iter', whose reference DIP runs used 100)")
 	nroots := flag.Int("nroots", 20, "-solver davidson: number of lowest roots to converge (theADCcode's 'nroots')")
-	convthr := flag.Float64("convthr", 1e-3, "-solver davidson: residual 2-norm convergence threshold in a.u. (theADCcode's 'convthr')")
-	maxdavsp := flag.Int("maxdavsp", 100, "-solver davidson: maximum subspace dimension before a thick restart (theADCcode's 'maxdavsp')")
+	convthr := flag.Float64("convthr", 1e-3, "-solver davidson: residual 2-norm convergence threshold in a.u. (theADCcode's 'convthr'). The -fano QMQ solve takes 1e-8 unless this flag is given: a decay width needs the vector of |Phi>, not only its energy")
+	maxdavsp := flag.Int("maxdavsp", 100, "-solver davidson: maximum subspace dimension before a thick restart (theADCcode's 'maxdavsp'). The -fano QMQ solve takes 300 unless this flag is given")
 	maxdavit := flag.Int("maxdavit", 200, "-solver davidson: iteration cap before giving up unconverged")
 	moPath := flag.String("mo", "", "MO-coefficient/overlap sidecar for atom-resolved 2h populations")
 	sym := flag.String("sym", "all", "target dication irrep: all | none | <0-based index>")
@@ -147,9 +147,11 @@ func main() {
 	fanoPhiGuess := flag.String("fano-phi-guess", "", "-fano-phi-holes: take as |Phi> the screened interior candidate with the largest overlap with the |Phi> in this file (as -fano-phi-save writes it), instead of the -fano-phi-branch rank: finds one charge-resonance branch again at another transfer scaling (-fano-lambda)")
 	fanoPhiSave := flag.String("fano-phi-save", "", "-fano-phi-holes: write the converged |Phi> (Q coordinates, float64) to this file, for -fano-phi-guess")
 	fanoPhiTol := flag.Float64("fano-phi-tol", 1e-10, "-fano-phi-holes: residual goal ||(QHQ - E) Phi|| in hartree; a polish that stops above it (the float64 floor) is reported in the document, not hidden")
-	fanoScheme := flag.String("fano-scheme", "a", "-fano: Q/P selection scheme. a = configurations by their holes (-fano-q/-fano-rule/-fano-qp). b = adapted intermediate states (Kolorenc & Averbukh 2020 §III B 2): the 2h1p configurations of each particle orbital are rotated onto the eigenstates of their block, and each adapted state is classified by its own two-hole character over site-localized occupied orbitals (needs -mo and -group sites covering the molecules): inner-valence -> Q, one-site -> excluded (-fano-b-onesite), two-site -> P. 1h stays Q, 3h2p follows the hole rule. -sip only. c = Fano-ADC22's channel partition: P = the lowest -fano-c-open first-order two-hole channels (eigenvectors of -(eps_k+eps_l) + <kl||mn> over canonical occupied orbitals, singlet and triplet together) of each two-hole irrep, times every virtual; every other 2h1p state and the 1h class are Q, 3h2p follows the hole rule")
+	fanoScheme := flag.String("fano-scheme", "a", "-fano: Q/P selection scheme. a = configurations by their holes (-fano-q/-fano-rule/-fano-qp). b = adapted intermediate states (Kolorenc & Averbukh 2020 §III B 2): the 2h1p configurations of each particle orbital are rotated onto the eigenstates of their block, and each adapted state is classified by its own two-hole character over site-localized occupied orbitals (needs -mo and -group sites covering the molecules): inner-valence -> Q, one-site -> excluded (-fano-b-onesite), two-site -> P. 1h stays Q, 3h2p follows the hole rule. -sip only. c = Fano-ADC22's channel partition: the open channels are the lowest -fano-c-open first-order two-hole channels (eigenvectors of -(eps_k+eps_l) + <kl||mn> over canonical occupied orbitals, singlet and triplet together) of each two-hole irrep, and P is built on them for every virtual as -fano-c-basis says (by default the eigenstates of each particle's 2h1p block with the largest weight on them); every other 2h1p state and the 1h class are Q, 3h2p follows the hole rule")
 	fanoCOpen := flag.String("fano-c-open", "", "-fano-scheme c: open channel count per two-hole irrep, comma-separated in FCIDUMP irrep order (Fano-ADC22's openC2_inp)")
 	fanoBInner := flag.String("fano-b-inner", "e<-1.0", "-fano-scheme b: the inner-valence occupied orbitals (an orbital list: indices, @SITE[.k], e<X); an adapted state with at least -fano-b-cut of its two-hole weight on pairs containing one of them is bound")
+	fanoCBasis := flag.String("fano-c-basis", defaultCBasis, "-fano-scheme c: what -fano-c-open counts. overlap = the eigenstates of each particle's own 2h1p block (scheme B's adapted states), keeping per particle the -fano-c-open with the largest weight on the open first-order channels, which is Fano-ADC22's selection; block = the same eigenstates, lowest -fano-c-open per particle; channel = the first-order two-hole channels themselves, one rotation for every particle")
+	fanoSavePseudo := flag.String("fano-save-pseudo", "", "-fano: write the retained PMP pseudo-spectrum (E_i, gamma_i = 2 pi g_i^2, hartree) to this text file, for imaging it with another code")
 	fanoBCut := flag.Float64("fano-b-cut", 0.5, "-fano-scheme b: weight above which an adapted state counts as inner-valence or one-site")
 	fanoBParticle := flag.String("fano-b-particle", "free", "-fano-scheme b: which two-site adapted states are P. free (default) = only those whose particle is a FREE virtual (the virtuals are rotated, per irrep, into the real-atom AO span 'compact' and its complement 'free', i.e. the ghost/diffuse continuum content); a compact particle is a bound D+A* charge-transfer/excitation state and is excluded. any = every two-site state, the paper's rule. On the water dimer the bound-particle states carried ~125 meV of spurious width at Fano-CI level")
 	fanoBCompact := flag.Float64("fano-b-compact", 0.02, "-fano-scheme b -fano-b-particle free: projection eigenvalue above which a virtual direction counts as compact")
@@ -360,6 +362,11 @@ func main() {
 			return fanoConfig{}, fmt.Errorf("bad -fano-scheme %q (want a, b or c)", *fanoScheme)
 		}
 		var cOpen []int
+		switch *fanoCBasis {
+		case "channel", "block", "overlap":
+		default:
+			return fanoConfig{}, fmt.Errorf("bad -fano-c-basis %q (want channel, block or overlap)", *fanoCBasis)
+		}
 		if *fanoScheme == "c" {
 			if *fanoCOpen == "" {
 				return fanoConfig{}, fmt.Errorf("-fano-scheme c needs -fano-c-open")
@@ -407,6 +414,16 @@ func main() {
 			return fanoConfig{}, err
 		}
 		avg, err := parseAverageMode(*stAverage)
+		// The QMQ Davidson's own defaults; -convthr and -maxdavsp override them when given.
+		qConvThr, qMaxDavSp := fanoQConvThr, fanoQMaxDavSp
+		flag.Visit(func(f *flag.Flag) {
+			switch f.Name {
+			case "convthr":
+				qConvThr = *convthr
+			case "maxdavsp":
+				qMaxDavSp = *maxdavsp
+			}
+		})
 		if err != nil {
 			return fanoConfig{}, err
 		}
@@ -414,9 +431,10 @@ func main() {
 			sip: base, variant: variant, vacancy: vacancy, qOrbs: qOrbs, rule: rule,
 			vacancySpec: *fanoInit, qSpec: *fanoQ, phiSpec: *fanoPhiHoles,
 			scheme: *fanoScheme, bInner: *fanoBInner, bCut: *fanoBCut, bOneSite: *fanoBOneSite,
-			bParticle: *fanoBParticle, bCompactThresh: *fanoBCompact, cOpen: cOpen,
+			bParticle: *fanoBParticle, bCompactThresh: *fanoBCompact, cOpen: cOpen, cBasis: *fanoCBasis, savePseudo: *fanoSavePseudo,
 			nth: *fanoNth, qMin: *fanoQMin, qRoots: *fanoQRoots, qSolver: *fanoQSolver,
 			qpSpec: *fanoQP, phiHoles: phiHoles, phiTol: *fanoPhiTol,
+			qConvThr: qConvThr, qMaxDavSp: qMaxDavSp,
 			phiBranch: *fanoPhiBranch, phiGuess: *fanoPhiGuess, phiSave: *fanoPhiSave,
 			engine: *fanoEngine, order: *fanoOrder, siShift: *fanoSIShift, gminRel: *fanoGMinRel,
 			lambdaSpec: *fanoLambda, saveG: *fanoSaveG, imageG: *fanoImageG, decompose: *fanoDecompose,

@@ -91,9 +91,11 @@ type FanoDocument struct {
 	EPhiEV      float64 `json:"e_phi_ev"`
 	PhiWeight   float64 `json:"phi_weight"` // its weight on the vacancy's 1h configuration
 	PhiRoot     int     `json:"phi_root"`   // which QMQ root (-1: an interior state, -fano-phi-holes)
-	// PhiResidual is ||(QHQ - E_Phi) Phi|| of an interior state and PhiLadder its value
-	// before and after each polish step; PhiConverged says whether -fano-phi-tol was met.
-	// The coupling vector's noise floor scales with this residual squared.
+	// PhiResidual is ||(QHQ - E_Phi) Phi||: of the selected root for an iterative QMQ solve
+	// (absent for the dense one, which is exact), of the polished state for an interior one.
+	// PhiLadder is the interior state's value before and after each polish step and
+	// PhiConverged says whether -fano-phi-tol was met. The couplings carry a relative error
+	// of the order of this residual over the gap to the neighbouring Q roots.
 	PhiResidual  float64   `json:"phi_residual,omitempty"`
 	PhiLadder    []float64 `json:"phi_residual_ladder,omitempty"`
 	PhiConverged bool      `json:"phi_converged,omitempty"`
@@ -258,8 +260,12 @@ type fanoConfig struct {
 	// bCompactThresh is the projection eigenvalue above which a virtual direction is compact.
 	bParticle      string
 	bCompactThresh float64
-	// cOpen (-fano-c-open) is scheme C's open channel count per two-hole irrep.
-	cOpen []int
+	// cOpen (-fano-c-open) is scheme C's open channel count per two-hole irrep, and cBasis
+	// (-fano-c-basis) what it counts in: "overlap" (also ""), "block" or "channel".
+	cOpen  []int
+	cBasis string
+	// savePseudo (-fano-save-pseudo) receives the retained pseudo-spectrum as text.
+	savePseudo string
 	// phiHoles (-fano-phi-holes) selects |Phi> as the interior QMQ root heaviest on the
 	// main-class configuration with these holes; phiTol is its residual goal.
 	phiHoles []int
@@ -287,6 +293,10 @@ type fanoConfig struct {
 	qMin          float64 // -fano-qmin: minimum |Phi> weight on the vacancy configuration
 	qRoots        int     // -fano-qroots: QMQ roots to converge
 	qSolver       string  // -fano-qsolver: solver for QMQ ("" = davidson, or dense when -solver dense)
+	// qConvThr and qMaxDavSp are the QMQ Davidson's residual threshold and subspace cap:
+	// -convthr and -maxdavsp when given, otherwise fanoQConvThr and fanoQMaxDavSp.
+	qConvThr  float64
+	qMaxDavSp int
 
 	emax, emaxRel   float64 // final-state energy ceiling: absolute (Eh) or a multiple of E_Phi
 	wmin, gmin      float64 // final-state cuts
@@ -999,6 +1009,7 @@ func runFano(d *fcidump.Data, cfg fanoConfig) error {
 				qcfg := cfg.sip
 				qcfg.nroots = cfg.qRoots
 				qcfg.solver = qSolver
+				qcfg.convthr, qcfg.maxdavsp = cfg.qConvThr, cfg.qMaxDavSp
 				res, qmx, err := solveFanoSpace(ch, "fano QMQ", fam, qsp, qcfg, lanczos.Options{}, true)
 				if err != nil {
 					return err
@@ -1006,6 +1017,20 @@ func runFano(d *fcidump.Data, cfg fanoConfig) error {
 				defer qmx.Release()
 				if phi, err = fano.SelectDiscrete(qsp, res, cfg.vacancy, cfg.nth, cfg.qMin); err != nil {
 					return err
+				}
+				// An iterative solve stops on -maxdavit or a deflated correction block as
+				// well as on -convthr, so the residual it reached is reported, not assumed.
+				rnorm := func(j int) float64 {
+					if j < len(res.Residual) {
+						return res.Residual[j]
+					}
+					return 0
+				}
+				doc.PhiResidual = rnorm(phi.Root)
+				if qSolver == "davidson" && doc.PhiResidual > qcfg.convthr {
+					fmt.Fprintf(os.Stderr, "adcgo: fano: WARNING QMQ root %d stopped at residual %.2e, above "+
+						"-convthr %.0e; the couplings carry that error over the gap to the neighbouring "+
+						"roots. Raise -maxdavit or -maxdavsp.\n", phi.Root, doc.PhiResidual, qcfg.convthr)
 				}
 				// The same audit the interior path keeps: the converged roots within 0.5 eV
 				// of E_Phi and their vacancy weight. A split line (the 2a1 of a water among
@@ -1023,8 +1048,8 @@ func runFano(d *fcidump.Data, cfg fanoConfig) error {
 					for i := range vec {
 						vec[i] = res.FullVecs.At(i, j)
 					}
-					doc.C4Audit = append(doc.C4Audit, FanoAudit{EnergyEV: e * hartreeToEV, TargetWeight: w,
-						Classes: fano.ClassWeights(qsp, vec), Selected: j == phi.Root})
+					doc.C4Audit = append(doc.C4Audit, FanoAudit{EnergyEV: e * hartreeToEV, Residual: rnorm(j),
+						TargetWeight: w, Classes: fano.ClassWeights(qsp, vec), Selected: j == phi.Root})
 				}
 				return nil
 			})
@@ -1035,8 +1060,8 @@ func runFano(d *fcidump.Data, cfg fanoConfig) error {
 		doc.EPhiHartree, doc.EPhiEV = phi.Energy, phi.Energy*hartreeToEV
 		doc.PhiWeight, doc.PhiRoot = phi.Weight, phi.Root
 		doc.PhiClassWeights = fano.ClassWeights(qsp, phi.Vec)
-		fmt.Fprintf(os.Stderr, "adcgo: fano: E_Phi = %.6f Eh = %.4f eV (QMQ root %d, weight %.4f)\n",
-			phi.Energy, doc.EPhiEV, phi.Root, phi.Weight)
+		fmt.Fprintf(os.Stderr, "adcgo: fano: E_Phi = %.6f Eh = %.4f eV (QMQ root %d, weight %.4f, residual %.2e)\n",
+			phi.Energy, doc.EPhiEV, phi.Root, phi.Weight, doc.PhiResidual)
 
 		// --- The coupling vector, from ONE parent mat-vec. ---
 		err = stage("coupling vector", func() error {
@@ -1130,6 +1155,11 @@ func runFano(d *fcidump.Data, cfg fanoConfig) error {
 			})
 			if err != nil {
 				return err
+			}
+			if cfg.savePseudo != "" {
+				if err := writePseudo(cfg.savePseudo, ps, phi.Energy); err != nil {
+					return err
+				}
 			}
 			return imageAndClassify(&doc, cfg, psp, res, ps, phi, nocc)
 		})
@@ -1435,6 +1465,18 @@ func newFanoMatrix(ch *chooser, label string, sp *sip.Space, ints *integrals.Sto
 	return mx, nil
 }
 
+// writePseudo writes the retained pseudo-spectrum, one "E_i gamma_i" line per PMP state
+// in hartree and hartree squared, the layout another code's Stieltjes input takes.
+func writePseudo(path string, ps *fano.Pseudo, ePhi float64) error {
+	var b strings.Builder
+	fmt.Fprintf(&b, "# ADCgo PMP pseudo-spectrum: E_Phi = %.10f Eh, %d states\n", ePhi, len(ps.Energy))
+	b.WriteString("# E_i (Eh, PMP eigenvalue)   gamma_i = 2*pi*g_i^2 (Eh^2)\n")
+	for i, e := range ps.Energy {
+		fmt.Fprintf(&b, "%.10f %.6e\n", e, ps.Gamma[i])
+	}
+	return os.WriteFile(path, []byte(b.String()), 0o644)
+}
+
 // orderSeries is every evaluated order and its Gamma in meV.
 func orderSeries(r *stieltjes.Result) ([]int, []float64) {
 	k := make([]int, len(r.Orders))
@@ -1540,6 +1582,15 @@ func spinName(s dip.Spin) string {
 	}
 	return "singlet"
 }
+
+// The QMQ Davidson's defaults. The general -convthr default (1e-3) converges E_Phi to
+// about 1e-7 Eh but leaves |Phi> rotated by several 1e-3, which is 1-3% on a single
+// coupling; and with a few dozen roots the general -maxdavsp default (100) restarts on
+// every iteration, several times slower to the same residual.
+const (
+	fanoQConvThr  = 1e-8
+	fanoQMaxDavSp = 300
+)
 
 // solveFanoSpace solves one Fano sub-problem. lopts carries the caller's Krylov settings
 // (block width, start rows) for the PMP solve; a zero value takes the -solver defaults,

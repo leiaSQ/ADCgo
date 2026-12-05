@@ -840,6 +840,9 @@ func buildSchemeBWith(md *mo.Data, cfg fanoConfig, ssp *sip.Space, f sipFamily, 
 	return part, adaptedFamily{parent: ssp, full: full, sf: f}, st, nil
 }
 
+// defaultCBasis is -fano-c-basis when it is not given: Fano-ADC22's selection.
+const defaultCBasis = "overlap"
+
 // buildSchemeC is -fano-scheme c, Fano-ADC22's channel partition. A channel is an
 // eigenvector of the first-order two-hole matrix over canonical occupied orbitals,
 //
@@ -855,6 +858,14 @@ func buildSchemeBWith(md *mo.Data, cfg fanoConfig, ssp *sip.Space, f sipFamily, 
 // The Ne2 parity runs could use scheme B because every 2p^-2 channel was open there,
 // and a rotation inside an entirely selected span changes nothing; a partial selection
 // needs the channels themselves.
+//
+// -fano-c-basis block selects instead within each particle's own 2h1p block of the
+// secular matrix (scheme B's adapted states, which depend on the particle): the lowest
+// -fano-c-open of them per particle. -fano-c-basis overlap diagonalizes the same blocks
+// but keeps, per particle, the -fano-c-open eigenvectors with the largest weight on the
+// open first-order channels, whatever their energy order. The bases span different P
+// spaces as soon as a channel is closed. overlap is the default: it is the selection
+// Fano-ADC22 makes, and the one its widths were reproduced with.
 func buildSchemeC(cfg fanoConfig, ssp *sip.Space, f sipFamily, pmx fanoMatrix, base *fano.Partition,
 	eps []float64, nocc int, orbSym []int) (*fano.Partition, adaptedFamily, schemeBStats, error) {
 
@@ -887,7 +898,16 @@ func buildSchemeC(cfg fanoConfig, ssp *sip.Space, f sipFamily, pmx fanoMatrix, b
 		}
 	}
 
-	K := firstOrderTwoHole(f, eps, nocc)
+	cBasis := cfg.cBasis
+	if cBasis == "" {
+		cBasis = defaultCBasis
+	}
+	overlap := cBasis == "overlap"
+	block := overlap || cBasis == "block"
+	var K *mat.SymDense
+	if !block || overlap {
+		K = firstOrderTwoHole(f, eps, nocc)
+	}
 	nso := 2 * nocc
 	pair := func(a, b int) int { return a*(2*nso-a-1)/2 + (b - a - 1) } // a < b
 
@@ -929,70 +949,18 @@ func buildSchemeC(cfg fanoConfig, ssp *sip.Space, f sipFamily, pmx fanoMatrix, b
 			return nil, adaptedFamily{}, st, fmt.Errorf("-fano-c-open: two-hole irrep %d has %d channels, "+
 				"%d requested open", h2+1, ng, open)
 		}
-		// Two-hole amplitudes of the first particle's rows, one column per row and one
-		// matrix per particle spin orbital, then K in that basis.
-		amps := map[int]*mat.Dense{}
-		for x, gi := range gs {
-			terms, err := ssp.DetExpansion(groups[gi].rows[0])
-			if err != nil {
+		var U backend.Mat
+		cut := channelCut{Irrep: h2 + 1, Channels: ng, Open: open}
+		if !block || overlap {
+			if U, err = channelRotation(ssp, groups, gs, K, pair, &cut); err != nil {
 				return nil, adaptedFamily{}, st, err
 			}
-			for _, t := range terms {
-				if len(t.Holes) != 2 || len(t.Parts) != 1 {
-					continue
-				}
-				X, ok := amps[t.Parts[0]]
-				if !ok {
-					X = mat.NewDense(K.SymmetricDim(), ng, nil)
-					amps[t.Parts[0]] = X
-				}
-				p := pair(t.Holes[0], t.Holes[1])
-				X.Set(p, x, X.At(p, x)+t.Coef)
-			}
 		}
-		Hg := mat.NewSymDense(ng, nil)
-		for _, X := range amps {
-			var KX, XKX mat.Dense
-			KX.Mul(K, X)
-			XKX.Mul(X.T(), &KX)
-			for x := range ng {
-				for y := x; y < ng; y++ {
-					Hg.SetSym(x, y, Hg.At(x, y)+0.5*(XKX.At(x, y)+XKX.At(y, x)))
-				}
-			}
-		}
-		var es mat.EigenSym
-		if !es.Factorize(Hg, true) {
-			return nil, adaptedFamily{}, st, fmt.Errorf("fano: scheme C: first-order two-hole matrix of "+
-				"irrep %d did not diagonalize", h2+1)
-		}
-		vals := es.Values(nil)
-		var Ud mat.Dense
-		es.VectorsTo(&Ud)
-		U := backend.NewMat(ng, ng)
-		for x := range ng {
-			for q := range ng {
-				U.Set(x, q, Ud.At(x, q))
-			}
-		}
-		cut := channelCut{Irrep: h2 + 1, Channels: ng, Open: open}
-		if open > 0 {
-			cut.LastOpenEV = vals[open-1] * hartreeToEV
-		}
-		if open < ng {
-			cut.FirstShutEV = vals[open] * hartreeToEV
-		}
-		st.Channels = append(st.Channels, cut)
-		if open > 0 && open < ng && (vals[open]-vals[open-1])*hartreeToEV < 0.05 {
-			fmt.Fprintf(os.Stderr, "adcgo: fano: WARNING scheme C: two-hole irrep %d is cut between "+
-				"channels %.3f and %.3f eV; a gap this small makes the open set ill-defined\n",
-				h2+1, cut.LastOpenEV, cut.FirstShutEV)
-		}
-
 		nv := len(groups[gs[0]].rows)
 		gBlocks := make([]fano.AdaptedBlock, nv)
+		gaps := make([][2]float64, nv) // block basis: each particle's last open / first closed
 		parallel.Chunks(nv, parallel.ChunkWorkers(nv), func(_, lo, hi int) {
-			A := mat.NewDense(ng, ng, nil)
+			A := backend.NewMat(ng, ng)
 			for j := lo; j < hi; j++ {
 				rows := make([]int, ng)
 				for x, gi := range gs {
@@ -1002,6 +970,20 @@ func buildSchemeC(cfg fanoConfig, ssp *sip.Space, f sipFamily, pmx fanoMatrix, b
 					for y := range ng {
 						A.Set(x, y, M2.At(rows[x]-off, rows[y]-off))
 					}
+				}
+				if block {
+					vals, Uj := backend.Gonum{}.SymEig(A)
+					if overlap {
+						vals, Uj = openFirst(vals, Uj, U, open)
+					}
+					if open > 0 {
+						gaps[j][0] = vals[open-1]
+					}
+					if open < ng {
+						gaps[j][1] = vals[open]
+					}
+					gBlocks[j] = fano.AdaptedBlock{Rows: rows, U: Uj, Values: vals}
+					continue
 				}
 				d := make([]float64, ng)
 				for q := range ng {
@@ -1016,6 +998,18 @@ func buildSchemeC(cfg fanoConfig, ssp *sip.Space, f sipFamily, pmx fanoMatrix, b
 				gBlocks[j] = fano.AdaptedBlock{Rows: rows, U: U, Values: d}
 			}
 		})
+		if block && !overlap {
+			// Report the particle whose cut is narrowest: that is where the open set is
+			// least well defined.
+			best := math.Inf(1)
+			for _, gp := range gaps {
+				if open > 0 && open < ng && gp[1]-gp[0] < best {
+					best = gp[1] - gp[0]
+					cut.LastOpenEV, cut.FirstShutEV = gp[0]*hartreeToEV, gp[1]*hartreeToEV
+				}
+			}
+		}
+		st.Channels = append(st.Channels, cut)
 		for _, bl := range gBlocks {
 			for q, row := range bl.Rows {
 				if q < open {
@@ -1048,11 +1042,122 @@ func buildSchemeC(cfg fanoConfig, ssp *sip.Space, f sipFamily, pmx fanoMatrix, b
 		return nil, adaptedFamily{}, st, err
 	}
 	holes := func(row int) int { return len(ssp.Holes(row, nil)) }
-	desc := fmt.Sprintf("scheme C: first-order two-hole channels, open %v per two-hole irrep; adapted 2h1p "+
-		"states P %d, Q %d; 1h in Q; 3h2p by the hole rule [%s]", cfg.cOpen, st.AdaptedP, st.AdaptedQ,
+	basis := map[string]string{"channel": "first-order two-hole channels",
+		"block": "each particle's 2h1p block", "overlap": "each particle's 2h1p block, by open-channel weight"}[cBasis]
+	desc := fmt.Sprintf("scheme C: lowest of %s, open %v per two-hole irrep; adapted 2h1p "+
+		"states P %d, Q %d; 1h in Q; 3h2p by the hole rule [%s]", basis, cfg.cOpen, st.AdaptedP, st.AdaptedQ,
 		base.Selector())
 	part := fano.NewPartitionFromClasses(class, ssp.MainBlockSize(), holes, desc)
 	return part, adaptedFamily{parent: ssp, full: full, sf: f}, st, nil
+}
+
+// channelRotation builds scheme C's channel basis for one particle irrep: K in the
+// two-hole amplitudes of the first particle's 2h1p rows (one column per hole group, one
+// matrix per particle spin orbital), diagonalized; cut records the open/closed energies
+// and the caller's open count.
+func channelRotation(ssp *sip.Space, groups []holeGroup, gs []int, K *mat.SymDense,
+	pair func(a, b int) int, cut *channelCut) (backend.Mat, error) {
+	ng := len(gs)
+	amps := map[int]*mat.Dense{}
+	for x, gi := range gs {
+		terms, err := ssp.DetExpansion(groups[gi].rows[0])
+		if err != nil {
+			return backend.Mat{}, err
+		}
+		for _, t := range terms {
+			if len(t.Holes) != 2 || len(t.Parts) != 1 {
+				continue
+			}
+			X, ok := amps[t.Parts[0]]
+			if !ok {
+				X = mat.NewDense(K.SymmetricDim(), ng, nil)
+				amps[t.Parts[0]] = X
+			}
+			p := pair(t.Holes[0], t.Holes[1])
+			X.Set(p, x, X.At(p, x)+t.Coef)
+		}
+	}
+	Hg := mat.NewSymDense(ng, nil)
+	for _, X := range amps {
+		var KX, XKX mat.Dense
+		KX.Mul(K, X)
+		XKX.Mul(X.T(), &KX)
+		for x := range ng {
+			for y := x; y < ng; y++ {
+				Hg.SetSym(x, y, Hg.At(x, y)+0.5*(XKX.At(x, y)+XKX.At(y, x)))
+			}
+		}
+	}
+	var es mat.EigenSym
+	if !es.Factorize(Hg, true) {
+		return backend.Mat{}, fmt.Errorf("fano: scheme C: first-order two-hole matrix of "+
+			"irrep %d did not diagonalize", cut.Irrep)
+	}
+	vals := es.Values(nil)
+	var Ud mat.Dense
+	es.VectorsTo(&Ud)
+	U := backend.NewMat(ng, ng)
+	for x := range ng {
+		for q := range ng {
+			U.Set(x, q, Ud.At(x, q))
+		}
+	}
+	if cut.Open > 0 {
+		cut.LastOpenEV = vals[cut.Open-1] * hartreeToEV
+	}
+	if cut.Open < ng {
+		cut.FirstShutEV = vals[cut.Open] * hartreeToEV
+	}
+	if cut.Open > 0 && cut.Open < ng && (vals[cut.Open]-vals[cut.Open-1])*hartreeToEV < 0.05 {
+		fmt.Fprintf(os.Stderr, "adcgo: fano: WARNING scheme C: two-hole irrep %d is cut between "+
+			"channels %.3f and %.3f eV; a gap this small makes the open set ill-defined\n",
+			cut.Irrep, cut.LastOpenEV, cut.FirstShutEV)
+	}
+	return U, nil
+}
+
+// openFirst reorders one particle's block eigenpairs (vals, Uj, ascending) so the open
+// eigenvectors come first: the open with the largest weight sum_k<open (C^T Uj)_kq^2 on
+// the open channels C (columns of chans, ascending), each part kept in energy order.
+func openFirst(vals []float64, Uj, chans backend.Mat, open int) ([]float64, backend.Mat) {
+	ng := len(vals)
+	w := make([]float64, ng)
+	for q := range ng {
+		for k := range open {
+			var o float64
+			for x := range ng {
+				o += chans.At(x, k) * Uj.At(x, q)
+			}
+			w[q] += o * o
+		}
+	}
+	idx := make([]int, ng)
+	for q := range idx {
+		idx[q] = q
+	}
+	slices.SortStableFunc(idx, func(a, b int) int {
+		switch {
+		case w[a] > w[b]:
+			return -1
+		case w[a] < w[b]:
+			return 1
+		}
+		return 0
+	})
+	sel := idx[:open]
+	slices.Sort(sel)
+	rest := slices.Clone(idx[open:])
+	slices.Sort(rest)
+	order := append(slices.Clone(sel), rest...)
+	v := make([]float64, ng)
+	U := backend.NewMat(ng, ng)
+	for c, q := range order {
+		v[c] = vals[q]
+		for x := range ng {
+			U.Set(x, c, Uj.At(x, q))
+		}
+	}
+	return v, U
 }
 
 // firstOrderTwoHole is K_KL,MN = -(eps_K + eps_L) delta + <KL||MN> over the spin-orbital

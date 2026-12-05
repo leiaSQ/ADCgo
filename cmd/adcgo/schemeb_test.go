@@ -312,7 +312,7 @@ func TestSchemeCChannels(t *testing.T) {
 			for h := range nirr {
 				open[h] = min(k, len(ref[h]))
 			}
-			cfg := fanoConfig{sip: sipConfig{order: 2}, cOpen: open}
+			cfg := fanoConfig{sip: sipConfig{order: 2}, cOpen: open, cBasis: "channel"}
 			part, fam, st, err := buildSchemeC(cfg, ssp, f, pmx, base, eps, nocc, orbSym)
 			if err != nil {
 				t.Fatal(err)
@@ -337,15 +337,28 @@ func TestSchemeCChannels(t *testing.T) {
 				t.Errorf("sym %v open %v: P %d, want %d", sym, open, part.PSize(), wantP)
 			}
 			if k == 2 {
-				ea, _ := backend.Gonum{}.SymEig(fam.full.BuildMatrix())
 				em, _ := backend.Gonum{}.SymEig(pmx.BuildMatrix())
-				var de float64
-				for i := range ea {
-					de = math.Max(de, math.Abs(ea[i]-em[i]))
+				spectrumKept := func(label string, fam adaptedFamily) {
+					ea, _ := backend.Gonum{}.SymEig(fam.full.BuildMatrix())
+					var de float64
+					for i := range ea {
+						de = math.Max(de, math.Abs(ea[i]-em[i]))
+					}
+					if de > 1e-10 {
+						t.Errorf("sym %v %s: T^T M T and M spectra differ by %.3g", sym, label, de)
+					}
 				}
-				if de > 1e-10 {
-					t.Errorf("sym %v: T^T M T and M spectra differ by %.3g", sym, de)
+				spectrumKept("channel", fam)
+				// The block basis: same counts, its own particle-dependent rotation.
+				cfg.cBasis = "block"
+				bpart, bfam, _, err := buildSchemeC(cfg, ssp, f, pmx, base, eps, nocc, orbSym)
+				if err != nil {
+					t.Fatal(err)
 				}
+				if bpart.PSize() != wantP {
+					t.Errorf("sym %v block: P %d, want %d", sym, bpart.PSize(), wantP)
+				}
+				spectrumKept("block", bfam)
 			}
 		}
 		t.Logf("sym %v: %d two-hole irreps, channels per irrep %v", sym, nirr, func() []int {
