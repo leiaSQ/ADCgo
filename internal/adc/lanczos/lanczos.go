@@ -142,6 +142,22 @@ type Options struct {
 	// diagonal blocks, which is general successive band reduction. 0 disables it.
 	EigenB2 int
 
+	// EigenGemm selects the GEMM route for Mode B's projected banded eigensolve: one sweep of
+	// successive band reduction on the backend down to EigenB2 (sbrdev.go), the band->tridiagonal
+	// chase at that narrow width with its rotations replayed on the device when the backend can,
+	// and divide and conquer on the tridiagonal (tridc.go). The default route is a port of
+	// theADCcode's reduction and is bit-identical to it, but its arithmetic is plane rotations
+	// chained through shared columns, which neither a GPU nor a second core can speed up; this one
+	// does the same job as dense products. Its eigenvalues and pole strengths agree with the
+	// default to roundoff, and its eigenvector signs — and the basis inside any numerically
+	// degenerate cluster — are its own. With it, EigenB2 = 0 means EigenGemmB2Default.
+	EigenGemm bool
+
+	// EigenPhase, when non-nil, is called from the GEMM route's stages with a stage name and how
+	// far it has got. The stages are separate passes over different amounts of work, so they do
+	// not share EigenProgress's single column counter.
+	EigenPhase func(phase string, done, total int, elapsed time.Duration)
+
 	// Block overrides the Krylov block width, which is MainBlockSize() by default.
 	// 0 (the default) keeps every existing path unchanged, including its checkpoints.
 	//
