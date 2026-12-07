@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -71,7 +72,7 @@ func TestGPULanczosMatchesDense(t *testing.T) {
 				maxErr = best
 			}
 		}
-		if maxErr > 1e-7 {
+		if !(maxErr <= 1e-7) {
 			t.Errorf("%s spin %d: device Lanczos vs dense max eigenvalue error %g (>1e-7)", name, spin, maxErr)
 		}
 	}
@@ -211,4 +212,49 @@ func BenchmarkGPUBandEigReplay(b *testing.B) {
 			})
 		}
 	}
+}
+
+// TestGPUEigenGemmParity runs Mode B's projected eigensolve by the GEMM route on the device and by
+// the reference chase on the host, and requires the same eigenvalues and the same moments of the
+// returned eigenvector rows (see stripMoments for why moments and not the rows themselves).
+func TestGPUEigenGemmParity(t *testing.T) {
+	gpu, name := gpuBackend(t)
+	ref := backend.Gonum{}
+	for _, sh := range []struct{ nb, b, b2 int }{{6, 8, 3}, {9, 5, 2}, {7, 6, 1}, {10, 24, 8}, {30, 40, 16}} {
+		blocks, _ := buildBlockTri(sh.nb, sh.b, int64(sh.nb*100+sh.b))
+		dim := sh.nb * sh.b
+		th0, top0, bot0, _, _ := diagProjected(ref, blocks, dim, sh.b, sh.b, true, 0, false, 0, nil, nil, false, nil)
+		th1, top1, bot1, _, _ := diagProjected(gpu, blocks, dim, sh.b, sh.b, true, 0, false, sh.b2, nil, nil, true, nil)
+		scale := 0.0
+		for _, v := range th0 {
+			scale = math.Max(scale, math.Abs(v))
+		}
+		for k := range th0 {
+			if !(math.Abs(th0[k]-th1[k]) <= 1e-11*scale) { // !(ok): NaN must fail
+				t.Fatalf("%s blocks=%d b=%d: eigenvalue %d: host chase %.15g, device GEMM %.15g",
+					name, sh.nb, sh.b, k, th0[k], th1[k])
+			}
+		}
+		m0 := stripMoments(th0, append(append([][]float64{}, top0...), bot0...))
+		m1 := stripMoments(th1, append(append([][]float64{}, top1...), bot1...))
+		for p := range m0 {
+			tol := 1e-10 * math.Pow(scale, float64(p))
+			for i := range m0[p] {
+				if !(math.Abs(m0[p][i]-m1[p][i]) <= tol) {
+					t.Fatalf("%s blocks=%d b=%d: moment %d entry %d: host chase %.15g, device GEMM %.15g",
+						name, sh.nb, sh.b, p, i, m0[p][i], m1[p][i])
+				}
+			}
+		}
+	}
+}
+
+// TestGPUEigenGemmTiming times the GEMM route on the device at a production shape; see
+// eigenGemmTiming. Skipped unless EIGGEMM_SHAPE is set.
+func TestGPUEigenGemmTiming(t *testing.T) {
+	if os.Getenv("EIGGEMM_SHAPE") == "" {
+		t.Skip("EIGGEMM_SHAPE not set")
+	}
+	gpu, name := gpuBackend(t)
+	eigenGemmTiming(t, gpu, name)
 }

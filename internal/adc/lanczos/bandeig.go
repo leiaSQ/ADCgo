@@ -103,6 +103,16 @@ type bandEigOpts struct {
 	// reduction hands over Eᵀ·U1 (see bandreduce.go); reseeding here would discard it.
 	resumeZ []float64
 
+	// gemm, when non-nil, selects the GEMM route for the tridiagonal stage: divide and conquer on that
+	// backend (tridc.go) instead of tddiag's QL sweep. The QL sweep is a single dependency chain of
+	// plane rotations and the larger half of the solve once the band is narrow; divide and conquer
+	// does the same job as dense products. Opt-in because its result matches QL only to roundoff —
+	// and, inside a numerically degenerate cluster, only up to the choice of basis.
+	gemm backend.Backend
+
+	// phase, when non-nil, is told when a stage of the GEMM route finishes. See Options.EigenPhase.
+	phase func(name string, done, total int, elapsed time.Duration)
+
 	// aGrain overrides the band-matrix replay's grain; 0 means aGrainDefault.
 	//
 	// It exists for testability, and it is the only way the parallel band-matrix replay can be
@@ -239,7 +249,32 @@ func bandSymDiagFastOpts(bs bandStorage, o bandEigOpts) (evals []float64, z []fl
 		}
 		return nil, nil, 0, true
 	}
-	if l := tddiag(za, dim, d, e); l != 0 {
+	solved := false
+	if o.gemm != nil {
+		// The tridiagonal is checked before the divide and conquer sees it: a non-finite entry
+		// there makes it report a failure, and the QL fallback then returns NaN for everything,
+		// which hides which stage broke. e[0] is unused (e[i] couples i-1 and i).
+		if i := firstNonFinite(d); i >= 0 {
+			panic(fmt.Sprintf("lanczos: banded eigensolve: the band->tridiagonal chase left a "+
+				"non-finite diagonal at %d of %d (d=%g)", i, dim, d[i]))
+		}
+		if i := firstNonFinite(e[1:dim]); i >= 0 {
+			panic(fmt.Sprintf("lanczos: banded eigensolve: the band->tridiagonal chase left a "+
+				"non-finite off-diagonal at %d of %d (e=%g)", i+1, dim, e[i+1]))
+		}
+		t0 := time.Now()
+		if solved = tridiagDC(o.gemm, za, dim, d, e); solved {
+			if o.phase != nil {
+				o.phase("dc", dim, dim, time.Since(t0))
+			}
+		} else {
+			fmt.Fprintf(os.Stderr, "adcgo: banded eigensolve: the divide and conquer on the tridiagonal "+
+				"reported a failure; falling back to the QL sweep\n")
+		}
+	}
+	if solved {
+		// d is sorted and the strip is home; nothing is pending.
+	} else if l := tddiag(za, dim, d, e); l != 0 {
 		// tddiag gave up after 30 QL iterations on root l, leaving d[l-1..] unconverged. The
 		// Fortran returns this in ierr and the C++ wrapper checked it; discarding it meant a
 		// multi-day solve could return silently wrong eigenvalues. It is not fatal — roots
@@ -256,6 +291,20 @@ func bandSymDiagFastOpts(bs bandStorage, o bandEigOpts) (evals []float64, z []fl
 	}
 	if za.tape.n != 0 {
 		panic("lanczos: banded eigensolve returned with deferred eigenvector ops pending")
+	}
+	// A non-finite result is an error, not a spectrum: returned, it would be written out as NaN
+	// energies and pole strengths, and every downstream threshold test would wave it through.
+	route := "QL sweep"
+	if solved {
+		route = "divide and conquer"
+	}
+	if i := firstNonFinite(d); i >= 0 {
+		panic(fmt.Sprintf("lanczos: banded eigensolve: the %s returned a non-finite eigenvalue "+
+			"at %d of %d", route, i, dim))
+	}
+	if c := firstNonFiniteStrip(za.z, za.rows, za.ld, dim); c >= 0 {
+		panic(fmt.Sprintf("lanczos: banded eigensolve: the %s returned a non-finite eigenvector "+
+			"row in column %d of %d", route, c, dim))
 	}
 	// The reduction finished, so its restart point is not only useless but actively harmful: a rerun
 	// of the same job would resume a completed computation.
@@ -1235,4 +1284,60 @@ func tddiag(za *zAccum, n int, d, e []float64) int {
 		za.swap(i, k)
 	}
 	return 0
+}
+
+// firstNonFinite returns the smallest index i with x[i] NaN or ±Inf, or -1 if every entry is finite.
+//
+// The GEMM route's checks compare residuals against thresholds, and every comparison with NaN is
+// false: a NaN result passes `err > tol` as cleanly as a perfect one. Each stage therefore scans its
+// output with this before handing it on, so a non-finite value stops the solve at the stage that
+// made it instead of surfacing as NaN eigenvalues at the end.
+func firstNonFinite(x []float64) int {
+	workers := parallel.ChunkWorkers(len(x))
+	first := make([]int, max(workers, 1))
+	for w := range first {
+		first[w] = -1
+	}
+	parallel.Chunks(len(x), workers, func(w, lo, hi int) {
+		for i := lo; i < hi; i++ {
+			if v := x[i]; math.IsNaN(v) || math.IsInf(v, 0) {
+				first[w] = i
+				return
+			}
+		}
+	})
+	best := -1
+	for _, i := range first {
+		if i >= 0 && (best < 0 || i < best) {
+			best = i
+		}
+	}
+	return best
+}
+
+// firstNonFiniteStrip is firstNonFinite over the rows [0,rows) of each of the n columns of a strip
+// with leading dimension ld, ignoring the padding; it returns the first offending column, or -1.
+func firstNonFiniteStrip(z []float64, rows, ld, n int) int {
+	workers := parallel.ChunkWorkers(n)
+	first := make([]int, max(workers, 1))
+	for w := range first {
+		first[w] = -1
+	}
+	parallel.Chunks(n, workers, func(w, lo, hi int) {
+		for c := lo; c < hi; c++ {
+			for _, v := range z[c*ld : c*ld+rows] {
+				if math.IsNaN(v) || math.IsInf(v, 0) {
+					first[w] = c
+					return
+				}
+			}
+		}
+	})
+	best := -1
+	for _, c := range first {
+		if c >= 0 && (best < 0 || c < best) {
+			best = c
+		}
+	}
+	return best
 }

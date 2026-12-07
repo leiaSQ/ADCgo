@@ -371,9 +371,11 @@ var helpTopics = []helpTopic{
 			"",
 			"Mode B ends in a banded eigensolve of the projected matrix, and at production width that stage costs days rather than minutes: it is O(dim^2 x band) and runs on the CPU (no cuSOLVER band routine exists). -checkpoint or -profile makes it report the column it has reached, so a run is no longer silent between its last block and its results. -eig-workers turns on the parallel replay of that stage on the CPU, which is bit-exact but measured SLOWER than serial at the production bandwidth, so it is off by default. -eig-device instead replays the eigenvector rotations on a CUDA/HIP GPU, which is the one part of the stage a device suits: bandwidth-bound streaming over a multi-gigabyte accumulator, independent per row. -eig-b2 narrows the projected matrix's half-bandwidth first, which is the one structural saving: the reduction's band work is proportional to the bandwidth while its eigenvector work is not, so halving the bandwidth halves the larger half. The band reduction itself stays on the CPU, and no solver library helps — neither cuSOLVER nor hipSOLVER has a banded or tridiagonal eigensolver, and their dense syevd would want all dim x dim eigenvectors where this needs about 3000 rows of them.",
 			"",
+			"-eig-gemm replaces that stage with one built from dense products, which is what a GPU is fast at: a single sweep of successive band reduction on the device narrows the matrix to -eig-b2 (default 8), the chase runs at that width where it is cheap, and the tridiagonal is solved by divide and conquer, whose eigenvector work is again products on the device. Eigenvalues and pole strengths agree with the default route to roundoff; eigenvector signs, and the basis inside a numerically degenerate cluster, are its own rather than the reference code's, which is why it is a switch and not the default.",
+			"",
 			"    adcgo -fcidump testdata/h2o.fcidump -dip -solver lanczos-lowmem -sym all",
 		},
-		flags: []string{"solver", "lowmem-block", "eig-workers", "eig-device", "eig-b2"},
+		flags: []string{"solver", "lowmem-block", "eig-workers", "eig-device", "eig-b2", "eig-gemm"},
 		see:   []string{"mgpu", "matfree", "checkpoint"},
 	},
 	{

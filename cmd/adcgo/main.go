@@ -98,6 +98,7 @@ func main() {
 	eigB2 := flag.Int("eig-b2", 0, "-dip -solver lanczos-lowmem -lowmem-block 0: narrow the projected matrix's half-bandwidth to at most N before the band->tridiagonal reduction. That reduction's band work is proportional to the bandwidth while its eigenvector work is independent of it, so narrowing first is the one structural saving available — at production scale the band half is ~63 h of a ~100 h stage. The reduction exploits the block-tridiagonal structure and reaches about the Krylov block width (a factor of two) in seconds of GEMM; a smaller N is reported but not delivered, since going below the block width needs successive band reduction. 0 = off")
 	eigDevice := flag.Bool("eig-device", false, "-dip -solver lanczos-lowmem -lowmem-block 0 on a CUDA/HIP backend: replay the projected banded eigensolve's eigenvector rotations on the GPU. That half of the stage is bandwidth-bound streaming over a multi-gigabyte accumulator, which is what HBM is for; the band reduction driving it stays on the CPU because it synchronizes far too often for kernel launches. Off by default until the device path is confirmed bit-identical on the hardware in question")
 	mgpu := flag.Int("mgpu", 0, "-dip -solver lanczos-lowmem -lowmem-block 0, or -isr (each apply split by panel column): row-partition ONE sector across this many GPUs (0 = off), so a whole-band Mode B Krylov block that dwarfs a single GPU fits across a node. Sectors run serially, each spanning the pool; needs a fast inter-GPU link (NVLink)")
+	eigGemm := flag.Bool("eig-gemm", false, "-dip -solver lanczos-lowmem -lowmem-block 0: run the projected banded eigensolve as dense products on the backend instead of as chained plane rotations on one core — one sweep of successive band reduction down to -eig-b2 (default 8), the band->tridiagonal chase at that width with its rotations replayed on the GPU, then divide and conquer on the tridiagonal. This is the stage that otherwise outlasts the Krylov build by days. Eigenvalues and pole strengths agree with the default route to roundoff; eigenvector signs, and the basis inside a numerically degenerate cluster, are not those of the reference code, so the default stays the bit-exact port")
 	satChunk := flag.Int("satchunk", dip.SatChunkCols, "-mgpu matrix-free DIP only: column-chunk width of the per-device satellite gather. Each device stages a full-height n×w slab (n·w·8 bytes), and the applier fences twice per chunk — so raising this cuts both the ceil(b/w) element recompute (~15% at 64, ~8% at 128) and the barrier count, at proportionally more slab VRAM")
 	satTrace := flag.Bool("sat-trace", false, "-mgpu matrix-free DIP only: print a per-column-chunk timing breakdown of the satellite apply to stderr (gather / fences / operator fill / batched GEMM). A whole-band production mat-vec is 40 h and lanczos reports it as one number only once the block ends; the apply is ceil(b/-satchunk) chunks, so tracing per chunk gives the same split in ~1/27th of the time")
 	matfree := flag.String("matfree", "off", "matrix-free apply of large blocks — CVS-ADC(4) 2h1p×3h2p/2h1p² coupling and the order-3 SIP 2h1p×2h1p satellite (recompute vs store): off | auto | on. Trades resident memory for per-mat-vec recompute; auto switches per block using -maxmem. Required for large SIP-ADC(3) sectors whose dense satellite block is TB-scale (e.g. the production system)")
@@ -149,9 +150,9 @@ func main() {
 	fanoPhiTol := flag.Float64("fano-phi-tol", 1e-10, "-fano-phi-holes: residual goal ||(QHQ - E) Phi|| in hartree; a polish that stops above it (the float64 floor) is reported in the document, not hidden")
 	fanoScheme := flag.String("fano-scheme", "a", "-fano: Q/P selection scheme. a = configurations by their holes (-fano-q/-fano-rule/-fano-qp). b = adapted intermediate states (Kolorenc & Averbukh 2020 §III B 2): the 2h1p configurations of each particle orbital are rotated onto the eigenstates of their block, and each adapted state is classified by its own two-hole character over site-localized occupied orbitals (needs -mo and -group sites covering the molecules): inner-valence -> Q, one-site -> excluded (-fano-b-onesite), two-site -> P. 1h stays Q, 3h2p follows the hole rule. -sip only. c = Fano-ADC22's channel partition: the open channels are the lowest -fano-c-open first-order two-hole channels (eigenvectors of -(eps_k+eps_l) + <kl||mn> over canonical occupied orbitals, singlet and triplet together) of each two-hole irrep, and P is built on them for every virtual as -fano-c-basis says (by default the eigenstates of each particle's 2h1p block with the largest weight on them); every other 2h1p state and the 1h class are Q, 3h2p follows the hole rule")
 	fanoCOpen := flag.String("fano-c-open", "", "-fano-scheme c: open channel count per two-hole irrep, comma-separated in FCIDUMP irrep order (Fano-ADC22's openC2_inp)")
-	fanoBInner := flag.String("fano-b-inner", "e<-1.0", "-fano-scheme b: the inner-valence occupied orbitals (an orbital list: indices, @SITE[.k], e<X); an adapted state with at least -fano-b-cut of its two-hole weight on pairs containing one of them is bound")
 	fanoCBasis := flag.String("fano-c-basis", defaultCBasis, "-fano-scheme c: what -fano-c-open counts. overlap = the eigenstates of each particle's own 2h1p block (scheme B's adapted states), keeping per particle the -fano-c-open with the largest weight on the open first-order channels, which is Fano-ADC22's selection; block = the same eigenstates, lowest -fano-c-open per particle; channel = the first-order two-hole channels themselves, one rotation for every particle")
 	fanoSavePseudo := flag.String("fano-save-pseudo", "", "-fano: write the retained PMP pseudo-spectrum (E_i, gamma_i = 2 pi g_i^2, hartree) to this text file, for imaging it with another code")
+	fanoBInner := flag.String("fano-b-inner", "e<-1.0", "-fano-scheme b: the inner-valence occupied orbitals (an orbital list: indices, @SITE[.k], e<X); an adapted state with at least -fano-b-cut of its two-hole weight on pairs containing one of them is bound")
 	fanoBCut := flag.Float64("fano-b-cut", 0.5, "-fano-scheme b: weight above which an adapted state counts as inner-valence or one-site")
 	fanoBParticle := flag.String("fano-b-particle", "free", "-fano-scheme b: which two-site adapted states are P. free (default) = only those whose particle is a FREE virtual (the virtuals are rotated, per irrep, into the real-atom AO span 'compact' and its complement 'free', i.e. the ghost/diffuse continuum content); a compact particle is a bound D+A* charge-transfer/excitation state and is excluded. any = every two-site state, the paper's rule. On the water dimer the bound-particle states carried ~125 meV of spurious width at Fano-CI level")
 	fanoBCompact := flag.Float64("fano-b-compact", 0.02, "-fano-scheme b -fano-b-particle free: projection eigenvalue above which a virtual direction counts as compact")
@@ -361,12 +362,12 @@ func main() {
 		default:
 			return fanoConfig{}, fmt.Errorf("bad -fano-scheme %q (want a, b or c)", *fanoScheme)
 		}
-		var cOpen []int
 		switch *fanoCBasis {
 		case "channel", "block", "overlap":
 		default:
 			return fanoConfig{}, fmt.Errorf("bad -fano-c-basis %q (want channel, block or overlap)", *fanoCBasis)
 		}
+		var cOpen []int
 		if *fanoScheme == "c" {
 			if *fanoCOpen == "" {
 				return fanoConfig{}, fmt.Errorf("-fano-scheme c needs -fano-c-open")
@@ -413,7 +414,6 @@ func main() {
 		if err != nil {
 			return fanoConfig{}, err
 		}
-		avg, err := parseAverageMode(*stAverage)
 		// The QMQ Davidson's own defaults; -convthr and -maxdavsp override them when given.
 		qConvThr, qMaxDavSp := fanoQConvThr, fanoQMaxDavSp
 		flag.Visit(func(f *flag.Flag) {
@@ -424,6 +424,7 @@ func main() {
 				qMaxDavSp = *maxdavsp
 			}
 		})
+		avg, err := parseAverageMode(*stAverage)
 		if err != nil {
 			return fanoConfig{}, err
 		}
@@ -433,8 +434,8 @@ func main() {
 			scheme: *fanoScheme, bInner: *fanoBInner, bCut: *fanoBCut, bOneSite: *fanoBOneSite,
 			bParticle: *fanoBParticle, bCompactThresh: *fanoBCompact, cOpen: cOpen, cBasis: *fanoCBasis, savePseudo: *fanoSavePseudo,
 			nth: *fanoNth, qMin: *fanoQMin, qRoots: *fanoQRoots, qSolver: *fanoQSolver,
-			qpSpec: *fanoQP, phiHoles: phiHoles, phiTol: *fanoPhiTol,
 			qConvThr: qConvThr, qMaxDavSp: qMaxDavSp,
+			qpSpec: *fanoQP, phiHoles: phiHoles, phiTol: *fanoPhiTol,
 			phiBranch: *fanoPhiBranch, phiGuess: *fanoPhiGuess, phiSave: *fanoPhiSave,
 			engine: *fanoEngine, order: *fanoOrder, siShift: *fanoSIShift, gminRel: *fanoGMinRel,
 			lambdaSpec: *fanoLambda, saveG: *fanoSaveG, imageG: *fanoImageG, decompose: *fanoDecompose,
@@ -520,6 +521,7 @@ func main() {
 			eigWorkers:  *eigWorkers,
 			eigDevice:   *eigDevice,
 			eigB2:       *eigB2,
+			eigGemm:     *eigGemm,
 			profile:     *profile,
 			spec:        specCfg,
 		}
@@ -714,6 +716,7 @@ type dipConfig struct {
 	eigWorkers                                 int     // -eig-workers: banded eigensolve replay workers (0 = default)
 	eigDevice                                  bool    // -eig-device: replay the banded eigensolve's rotations on the GPU
 	eigB2                                      int     // -eig-b2: narrow the projected bandwidth before the reduction
+	eigGemm                                    bool    // -eig-gemm: the banded eigensolve as dense products on the backend
 	profile                                    bool
 	spec                                       specConfig
 	matFree                                    sip.MatFreeMode // dense (default) vs matrix-free 3h1p↔3h1p satellite region
@@ -738,7 +741,8 @@ func dipCkptPath(base string, spin dip.Spin, sym int) string {
 // solveDIPSectorMGPU previously each constructed Options independently.
 func dipLanczosOpts(cfg dipConfig, spin dip.Spin, targetSym int) lanczos.Options {
 	o := lanczos.Options{MaxBlocks: cfg.blocks, LowMemBlock: cfg.lowmemBlock,
-		EigenWorkers: cfg.eigWorkers, EigenDevice: cfg.eigDevice, EigenB2: cfg.eigB2}
+		EigenWorkers: cfg.eigWorkers, EigenDevice: cfg.eigDevice, EigenB2: cfg.eigB2,
+		EigenGemm: cfg.eigGemm}
 	if cfg.ckpt != "" && (cfg.solver == "lanczos" || cfg.solver == "lanczos-lowmem") {
 		o.Checkpoint = &lanczos.Checkpoint{
 			Path:  dipCkptPath(cfg.ckpt, spin, targetSym),
@@ -754,6 +758,10 @@ func dipLanczosOpts(cfg dipConfig, spin dip.Spin, targetSym int) lanczos.Options
 		prefix := fmt.Sprintf("dip spin=%d irrep=%d", spin, targetSym+1)
 		o.Progress = progressReporter(prefix)
 		o.EigenProgress = eigenProgressReporter(prefix)
+		o.EigenPhase = func(phase string, done, total int, elapsed time.Duration) {
+			fmt.Fprintf(os.Stderr, "progress %s eigensolve %s %d/%d elapsed=%s\n",
+				prefix, phase, done, total, elapsed.Round(time.Second))
+		}
 	}
 	return o
 }

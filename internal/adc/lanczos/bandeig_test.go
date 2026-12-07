@@ -1309,3 +1309,59 @@ func bytesEqual(a, b []float64) bool {
 	}
 	return true
 }
+
+// TestFirstNonFinite pins the scan the GEMM route's stage checks rely on: the smallest offending
+// index across chunk boundaries, -1 for an all-finite or empty slice, and the strip form skipping
+// the padding rows between ld and rows.
+func TestFirstNonFinite(t *testing.T) {
+	x := make([]float64, 10000)
+	if i := firstNonFinite(x); i != -1 {
+		t.Fatalf("all finite: got %d, want -1", i)
+	}
+	if i := firstNonFinite(nil); i != -1 {
+		t.Fatalf("empty: got %d, want -1", i)
+	}
+	x[9000], x[4321] = math.Inf(-1), math.NaN()
+	if i := firstNonFinite(x); i != 4321 {
+		t.Fatalf("got %d, want 4321", i)
+	}
+	const rows, ld, n = 3, 8, 500
+	z := make([]float64, ld*n)
+	z[7*ld+rows] = math.NaN() // padding: must be ignored
+	if c := firstNonFiniteStrip(z, rows, ld, n); c != -1 {
+		t.Fatalf("NaN in padding only: got column %d, want -1", c)
+	}
+	z[400*ld+2], z[123*ld] = math.Inf(1), math.NaN()
+	if c := firstNonFiniteStrip(z, rows, ld, n); c != 123 {
+		t.Fatalf("got column %d, want 123", c)
+	}
+}
+
+// TestBandEigRejectsNonFinite: a NaN in the matrix must stop the solve with a message naming the
+// stage, on both routes, rather than come back as NaN eigenvalues (H200 job 16304866 returned NaN
+// for every eigenvalue and its test still passed).
+func TestBandEigRejectsNonFinite(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		gemm backend.Backend
+		want string
+	}{
+		{"QL", nil, "QL sweep returned a non-finite"},
+		{"GEMM", backend.Gonum{}, "chase left a non-finite"},
+	} {
+		_, bs := buildBanded(60, 7, 20261206)
+		bs.set(30, 3, math.NaN())
+		func() {
+			defer func() {
+				r := recover()
+				if r == nil {
+					t.Fatalf("%s: a NaN in the matrix returned a spectrum instead of stopping", tc.name)
+				}
+				if msg := fmt.Sprint(r); !strings.Contains(msg, tc.want) {
+					t.Fatalf("%s: panic %q does not name the stage (want %q)", tc.name, msg, tc.want)
+				}
+			}()
+			bandSymDiagFastOpts(bs, bandEigOpts{topRows: 7, botRows: 7, gemm: tc.gemm})
+		}()
+	}
+}

@@ -304,7 +304,8 @@ func SolveLowMem(op Operator, be backend.Backend, opts Options) Result {
 	}
 	tEig := time.Now()
 	theta, topVecs, botVecs, sDense, stopped := diagProjected(be, blocks, dim, b, main, modeB,
-		opts.EigenWorkers, opts.EigenDevice, opts.EigenB2, opts.EigenProgress, eigCkpt)
+		opts.EigenWorkers, opts.EigenDevice, opts.EigenB2, opts.EigenProgress, eigCkpt,
+		opts.EigenGemm, opts.EigenPhase)
 	tm.Eig = time.Since(tEig)
 	if stopped {
 		// The reduction saved itself and gave up. Returning Interrupted makes the driver exit 64
@@ -375,13 +376,54 @@ func eigenAccel(be backend.Backend) backend.BandEigKernels {
 	return nil
 }
 
+// EigenGemmB2Default is the half-bandwidth the GEMM route narrows to when none is given.
+//
+// It trades the two stages against each other. The sweep that narrows to b2 uses panels b2 wide:
+// its flop count does not depend on b2, but thinner panels mean more windows and products further
+// from a GEMM's best rate. The chase that follows runs on one host core and costs, measured on the
+// reference implementation at dim 20000-40000,
+//
+//	dim^2 * (1.0e-8 + 1.9e-9 * b2) seconds,
+//
+// so at the production dimension (308000) it is 24 min at b2 = 4, 33 min at 8 and 1.8 h at 32,
+// against a sweep of about an hour whatever b2 is. 8 is where the chase stops mattering more than
+// the sweep.
+const EigenGemmB2Default = 8
+
+// eigenGemmBackend picks the backend the GEMM route's dense products run on: the backend itself,
+// or one device of a row-partitioned one. A partitioned backend splits panels by row across devices
+// for the mat-vec; the eigensolve's panels are its own and live whole on one device, for the same
+// reasons eigenAccel gives.
+//
+// Among several devices it takes the one with the most free memory. The eigensolve starts while the
+// Krylov panels and the operator's own blocks are still resident, and at the production shape it
+// adds tens of GB (the widened band matrix and the strip), so the emptiest device is the one least
+// likely to refuse the allocation. Devices that do not report their memory count as device 0 does.
+func eigenGemmBackend(be backend.Backend) backend.Backend {
+	pd, ok := be.(backend.PartitionedDevices)
+	if !ok || pd.NumParts() == 0 {
+		return be
+	}
+	best, bestFree := pd.PartBackend(0), uint64(0)
+	for d := 0; d < pd.NumParts(); d++ {
+		sub := pd.PartBackend(d)
+		if m, ok := sub.(backend.DeviceMemory); ok {
+			if free, _ := m.DeviceMem(); free > bestFree {
+				best, bestFree = sub, free
+			}
+		}
+	}
+	return best
+}
+
 // diagProjected builds the block-tridiagonal projected matrix T from the accepted blocks and
 // diagonalizes it. Mode B returns the top/bottom eigenvector slices via the banded solver
 // (topVecs is `main` rows, botVecs the last block's rows, each × dim); Mode A returns the full
 // dense eigenvectors sDense (dim×dim) instead. theta is ascending in both.
 func diagProjected(be backend.Backend, blocks []lmBlock, dim, b, main int, modeB bool,
 	eigenWorkers int, eigenDevice bool, eigenB2 int,
-	progress func(col, cols int, elapsed time.Duration), ckpt *bandEigCkpt) (theta []float64, topVecs, botVecs [][]float64, sDense backend.Mat, interrupted bool) {
+	progress func(col, cols int, elapsed time.Duration), ckpt *bandEigCkpt,
+	eigenGemm bool, phase func(name string, done, total int, elapsed time.Duration)) (theta []float64, topVecs, botVecs [][]float64, sDense backend.Mat, interrupted bool) {
 	if modeB {
 		band := max(min(2*b-1, dim-1), 0)
 		lastSize := 0
@@ -449,7 +491,24 @@ func diagProjected(be backend.Backend, blocks []lmBlock, dim, b, main int, modeB
 		// Stage 1, after the guard above so that guard keeps testing the ORIGINAL bandwidth: it decides
 		// whether the strips can be served at all, and handing it the narrowed value would divert every
 		// production run to the dense path.
-		if eigenB2 > 0 && eigenB2 < band {
+		if eigenGemm {
+			// The GEMM route. Its dense products go to ONE device — the strip and the band matrix
+			// are a few GB against a device's memory, and the windows of a sweep are one dependency
+			// chain — and the narrow chase replays on that device whether or not -eig-device was
+			// given, since a route chosen for its speed has no use for a host replay.
+			gbe := eigenGemmBackend(be)
+			eo.gemm, eo.phase = gbe, phase
+			if eo.accel == nil {
+				eo.accel = eigenAccel(be)
+			}
+			b2 := eigenB2
+			if b2 <= 0 {
+				b2 = EigenGemmB2Default
+			}
+			if b2 < band {
+				bs, eo.resumeZ = narrowProjectedGemm(gbe, blocks, dim, b2, eo, bs, phase)
+			}
+		} else if eigenB2 > 0 && eigenB2 < band {
 			if narrow, z1 := narrowProjected(blocks, dim, eigenB2, eo, bs); z1 != nil {
 				bs, eo.resumeZ = narrow, z1
 			}
