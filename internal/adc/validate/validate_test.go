@@ -789,6 +789,95 @@ func TestADC22PremaOracle(t *testing.T) {
 	}
 }
 
+// TestADC22TableIV gates the ADC(2,2)f main lines against Table IV of Kolorenč &
+// Averbukh, JCP 152, 214107 (2020): aug-cc-pVDZ, experimental bond lengths, frozen 1s
+// cores, no static self-energy. The FCIDUMPs are examples/ADC22_TableIV/{hf,n2,co}
+// (dump.in in each records the geometry); docs/adc22_verification.md has the table.
+//
+// The paper prints 0.01 eV, so that is the tolerance. It is not a rounding bound:
+// N2 1πu (17.177 vs 17.17) and CO 5σ (14.026 vs 14.02) sit 0.006-0.007 eV off, which
+// rounding alone would not give. The exact matrix is pinned by TestADC22PremaOracle; this
+// gate adds two more molecules and the linear-molecule C2v setup.
+//
+// Every main line is among the lowest roots of its irrep (the satellites start above
+// 25 eV), so a Davidson solve for the few lowest roots suffices; a1 = sym 0 carries the σ
+// lines, b1 = sym 2 the π line (b2 is its degenerate partner and is not re-solved).
+// Matrix-free, ~95 s and ~150 MB for all three molecules on 4 cores (N2 and CO irreps are
+// dim ~17-18k).
+func TestADC22TableIV(t *testing.T) {
+	if testing.Short() {
+		t.Skip("ADC(2,2) Davidson solves; -short skips it")
+	}
+	const tolEV = 0.01 // the paper's printed precision
+	type line struct {
+		vacancy string
+		root    int // 1-based root within the irrep
+		paperEV float64
+	}
+	type irrep struct {
+		sym   int
+		lines []line
+	}
+	for _, mol := range []struct {
+		name   string
+		irreps []irrep
+	}{
+		{"hf", []irrep{
+			{0, []line{{"3σ", 1, 19.72}}},
+			{2, []line{{"1π", 1, 15.73}}},
+		}},
+		{"n2", []irrep{
+			{0, []line{{"3σg", 1, 15.78}, {"2σu", 2, 18.76}}},
+			{2, []line{{"1πu", 1, 17.17}}},
+		}},
+		{"co", []irrep{
+			{0, []line{{"5σ", 1, 14.02}, {"4σ", 2, 19.42}}},
+			{2, []line{{"1π", 1, 16.82}}},
+		}},
+	} {
+		t.Run(mol.name, func(t *testing.T) {
+			d, err := fcidump.ReadFile(examples(filepath.Join("ADC22_TableIV", mol.name, mol.name+".fcidump")))
+			if err != nil {
+				t.Skipf("Table IV FCIDUMP unavailable: %v", err)
+			}
+			nocc := mp.NOcc(d)
+			eps := mp.OrbitalEnergies(d, nocc)
+			ints := integrals.New(d, nocc, d.OrbSym)
+			be := backend.Gonum{}
+			for _, ir := range mol.irreps {
+				nroots := 0
+				for _, l := range ir.lines {
+					nroots = max(nroots, l.root)
+				}
+				space := sip.NewSpace22(nocc, d.NORB, d.OrbSym, ir.sym)
+				mx := sip.New(space, ints, eps, sip.Order22, be)
+				mx.SetVariant(sip.VariantF)
+				mx.SetMatFree(sip.MatFreeOn, 0)
+				// MaxDim as the CLI's -maxdavsp default: 0 would mean a subspace of the full
+				// dimension, i.e. two n×n panels (~5 GB per N2 irrep).
+				res := lanczos.SolveDavidson(mx, be, lanczos.Options{NRoots: nroots, ConvThr: 1e-6, MaxDim: 100})
+				if len(res.Values) < nroots {
+					t.Fatalf("sym %d: Davidson returned %d roots, want %d", ir.sym, len(res.Values), nroots)
+				}
+				for k := range nroots {
+					if r := res.Residual[k]; r > 1e-6 {
+						t.Errorf("sym %d root %d: residual %.2e did not converge", ir.sym, k+1, r)
+					}
+				}
+				for _, l := range ir.lines {
+					got := res.Values[l.root-1] * au2eV
+					if de := got - l.paperEV; math.Abs(de) > tolEV {
+						t.Errorf("%s %s: ADCgo %.3f eV, Table IV %.2f eV (Δ %+.3f)",
+							mol.name, l.vacancy, got, l.paperEV, de)
+					}
+					t.Logf("%s %s (sym %d, dim %d, root %d): ADCgo %.3f eV, Table IV %.2f eV",
+						mol.name, l.vacancy, ir.sym, space.Size(), l.root, got, l.paperEV)
+				}
+			}
+		})
+	}
+}
+
 // SIP cross-validation: ADCgo's IP-ADC(2)/(3) vs pyscf's IP-ADC on *matched*
 // integrals (both read the same H2O/cc-pVDZ MO integrals — ADCgo from
 // testdata/h2o.fcidump, pyscf from the identical mol in scripts/fixtures/gen_sip_ref.py),
