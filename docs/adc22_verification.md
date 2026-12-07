@@ -5,6 +5,7 @@
   - Paper: Kolorenč & Averbukh, J. Chem. Phys. **152**, 214107 (2020), Table IV.
   - Code: Prema's 1h-ADC(2,2) variant F (rev. 3391b433251, Mar 2026), H2O run in `examples/ADC22.H2O.tar.bz2`.
 - **Result:** all main lines match the paper to its printed precision (0.01 eV). Every oracle state, main and satellite, matches the code to ≤ 0.03 meV.
+- **Gates:** `TestADC22TableIV` (all eight main lines, 0.01 eV) and `TestADC22PremaOracle` (all 371 oracle roots by root number, 1e-7 Ha; worst 0.0005 meV), both in `internal/adc/validate`.
 - Requires the 2h1p hole-order phase fix (`holeOrderPhase`, `internal/adc/sip/spinadapt.go`). Without it, C2v main lines were off by up to 0.27 eV, while C1 was already correct.
 
 ## Paper, Table IV (main IPs, eV)
