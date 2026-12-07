@@ -1,8 +1,12 @@
 package validate
 
 import (
+	"archive/tar"
+	"bufio"
+	"compress/bzip2"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -20,49 +24,30 @@ import (
 	"github.com/leiaSQ/ADCgo/internal/adc/matfree"
 	"github.com/leiaSQ/ADCgo/internal/adc/mo"
 	"github.com/leiaSQ/ADCgo/internal/adc/mp"
-	"github.com/leiaSQ/ADCgo/internal/adc/refout"
 	"github.com/leiaSQ/ADCgo/internal/adc/selfenergy"
 	"github.com/leiaSQ/ADCgo/internal/adc/sip"
 	"github.com/leiaSQ/ADCgo/internal/adc/spectrum"
 	"github.com/leiaSQ/goHPC/backend"
+	"gonum.org/v1/gonum/mat"
 )
 
-// Package validate cross-checks ADCgo's DIP-ADC(2) output against theADCcode's
-// h2o DIP reference (../ADCanalysis/examples/DIP_h2o, vendored under
-// testdata/reference) on *matched* integrals: scripts/fixtures/gen_ref_fcidump.py
-// reproduces the reference's exact DZP+diffuse basis, geometry, and frozen-core
-// active space (gated on SCF = -76.0498071428 Ha), so any residual is ADC method,
-// not basis.
+// Package validate holds ADCgo's end-to-end cross-checks:
 //
-// This runs ADCgo on the pyscf-*reproduced* integrals (gen_ref_fcidump.py), so the
-// residual vs theADCcode is now just pyscf-vs-GAMESS integral transcription noise —
-// the ADC(2) *method* is bit-identical. That was verified out-of-band by running
-// ADCgo on theADCcode's own exported integrals (../ADC/fcidump_export →
-// testdata/reference/h2o_dzp.matched.fcidump): the full DIP matrices agree to
-// ~1e-15 Ha and eigenvalues to ~1e-13 eV across all four irreps × both spins.
+//   - against theADCcode, only on theADCcode's own exported integrals
+//     (testdata/reference/h2o_dzp.matched.fcidump), so no basis or integral difference is
+//     left: TestDIPMatchedIntegrals (adc2dip) and TestSIPMatchedReference (ndadc3ip,
+//     adc2ipx);
+//   - against pyscf's IP-ADC on pyscf integrals: TestSIPvsPyscf, TestDysonvsPyscf;
+//   - regeneration guards that pin the committed ADCgo fixtures to the in-process solver.
 //
-// History: this comment previously attributed a 0.04..3.2 eV gap to the reference's
-// "Order: 4+" static self-energy. That was wrong on two counts — fplus never enters
-// the adc2dip matrix (it only feeds the two-hole population analysis), and the gap
-// survived on matched integrals. The real cause was an ADCgo bug in
-// backend.AddSubDiagConst (diagonal ran to the matrix edge, spilling constants onto
-// the later spin parts of spin-doubled ijkLMN blocks); fixed 2026-07-07. The band
-// below is now integral-noise-limited, not a method gap.
+// There is deliberately no DIP comparison between ADCgo on pyscf-regenerated integrals
+// and theADCcode's adcdip*.out: on those integrals the energies differ by pyscf-vs-GAMESS
+// transcription noise, and theADCcode's populations carry its Σ(4+) density correction
+// (adc_selector.cpp: the N-2 ISR uses Sigma4+), which ADCgo's DIP populations do not, so
+// such a test can only be a wide band. The adc2dip matrix itself has no Σ term, and on
+// matched integrals TestDIPMatchedIntegrals pins its eigenvalues to print precision.
 
-// Tolerances. The energy band is one-sided and wide to absorb pyscf-vs-GAMESS
-// integral-transcription noise (the ADC method itself is bit-exact — see the
-// matched-integral check noted in the package doc); the tight guarantees are on
-// structure (leading configs, irrep), pole strengths, the ground state, and
-// populations.
-const (
-	psMainThresh = 65.0  // "strong line" cutoff (percent) for the comparison
-	tolPS        = 5.0   // pole-strength agreement (percent); max observed ~3.7
-	energyFloor  = -0.15 // ADCgo must not sit below the reference (allowing FP slack)
-	energyCeil   = 3.5   // ... nor above it by more than the 4+ static self-energy gap
-	tolGroundE   = 0.15  // ground state (¹A₁): energy to the reference (eV)
-	tolGroundPS  = 1.0   // ground state: pole strength (percent)
-	tolPopSum    = 1e-3  // per-state PopSum vs ps/100 (ADCgo's own invariant)
-)
+const tolPopSum = 1e-3 // per-state PopSum vs ps/100 (ADCgo's own invariant)
 
 type fxLeading struct {
 	I, J  int
@@ -103,114 +88,17 @@ func loadFixture(t *testing.T) fxDoc {
 	return d
 }
 
-// byRefSector indexes the ADCgo fixture states by (reference symmetry, spin).
-// ADCgo's irrep labels now use theADCcode's GAMESS-UK numbering (emitted by the
-// FCIDUMP generators), so the mapping is the identity — sec.Irrep is the reference
-// file symmetry directly.
-func byRefSector(d fxDoc) map[[2]int][]fxState {
-	m := map[[2]int][]fxState{}
-	for _, sec := range d.Sectors {
-		key := [2]int{sec.Irrep, sec.Spin}
-		m[key] = append(m[key], sec.States...)
-	}
-	return m
-}
-
-func holes(l fxLeading) [2]int {
-	if l.I >= l.J {
-		return [2]int{l.I, l.J}
-	}
-	return [2]int{l.J, l.I}
-}
-
-// TestReferenceStructure: every strong reference line has an ADCgo state in the
-// mapped irrep+spin with the same leading two-hole configuration, a pole strength
-// within tolPS, and an energy in the (one-sided) static-self-energy band.
-func TestReferenceStructure(t *testing.T) {
-	adc := byRefSector(loadFixture(t))
-	var matched int
-	for _, name := range []string{"adcdip1.out", "adcdip2.out", "adcdip3.out", "adcdip4.out"} {
-		f, err := refout.ParseFile(testdata(filepath.Join("reference", name)))
-		if err != nil {
-			t.Fatalf("%s: %v", name, err)
-		}
-		for _, rs := range f.States {
-			if rs.PSPercent < psMainThresh || rs.EnergyEV < 30 || len(rs.Leading) == 0 {
-				continue
-			}
-			cand := adc[[2]int{f.Symmetry, rs.Spin}]
-			// Nearest ADCgo *strong* state by energy.
-			best, bestErr := fxState{}, math.Inf(1)
-			for _, a := range cand {
-				if a.PS < 50 {
-					continue
-				}
-				if e := math.Abs(a.EnergyEV - rs.EnergyEV); e < bestErr {
-					bestErr, best = e, a
-				}
-			}
-			if math.IsInf(bestErr, 1) {
-				t.Errorf("sym%d spin%d %.3f eV: no ADCgo strong state in sector", f.Symmetry, rs.Spin, rs.EnergyEV)
-				continue
-			}
-			matched++
-			// Leading two-hole config identity.
-			if len(best.Leading) == 0 || holes(best.Leading[0]) != [2]int{rs.Leading[0].I, rs.Leading[0].J} {
-				t.Errorf("sym%d spin%d %.3f eV: leading config %v, ref %v",
-					f.Symmetry, rs.Spin, rs.EnergyEV, best.Leading, rs.Leading[0])
-			}
-			if d := best.PS - rs.PSPercent; math.Abs(d) > tolPS {
-				t.Errorf("sym%d spin%d %.3f eV: ps %.2f vs ref %.2f (Δ=%.2f)",
-					f.Symmetry, rs.Spin, rs.EnergyEV, best.PS, rs.PSPercent, d)
-			}
-			if dev := best.EnergyEV - rs.EnergyEV; dev < energyFloor || dev > energyCeil {
-				t.Errorf("sym%d spin%d ref %.3f eV: ADCgo %.3f (dev %+.3f) outside [%.2f,%.2f] band",
-					f.Symmetry, rs.Spin, rs.EnergyEV, best.EnergyEV, dev, energyFloor, energyCeil)
-			}
-		}
-	}
-	if matched < 14 {
-		t.Errorf("only %d strong reference lines matched, want >= 14", matched)
-	}
-}
-
-// TestGroundStateAndPopulations: the ¹A₁ Auger@O ground state matches the
-// reference tightly (energy, ps, O-localized population), and every ADCgo state
-// with a population satisfies PopSum == ps/100.
-func TestGroundStateAndPopulations(t *testing.T) {
+// TestFixturePopSum: every ADCgo fixture state with a population satisfies
+// PopSum == ps/100. This is ADCgo's own invariant, not a comparison with any reference.
+func TestFixturePopSum(t *testing.T) {
 	d := loadFixture(t)
-	// ¹A₁ = ADCgo Irrep 1, spin 1; lowest state.
-	var g *fxState
-	for i := range d.Sectors {
-		sec := d.Sectors[i]
-		if sec.Irrep == 1 && sec.Spin == 1 && len(sec.States) > 0 {
-			g = &sec.States[0]
-			break
-		}
-	}
-	if g == nil {
-		t.Fatal("no ¹A₁ sector in fixture")
-	}
-	const refE, refPS, refO = 39.660357, 83.39, 0.8065
-	if math.Abs(g.EnergyEV-refE) > tolGroundE {
-		t.Errorf("ground state %.4f eV vs ref %.4f (tol %.2f)", g.EnergyEV, refE, tolGroundE)
-	}
-	if math.Abs(g.PS-refPS) > tolGroundPS {
-		t.Errorf("ground state ps %.2f vs ref %.2f", g.PS, refPS)
-	}
-	if g.Pop == nil {
-		t.Fatal("ground state has no population (regenerate fixture with -mo)")
-	}
-	if o := g.Pop.OneSite["O"]; math.Abs(o-refO) > 0.03 {
-		t.Errorf("ground state O one-site %.4f vs ref %.4f", o, refO)
-	}
-
-	// PopSum == ps/100 for every state carrying a population.
+	var withPop int
 	for _, sec := range d.Sectors {
 		for _, s := range sec.States {
 			if s.Pop == nil {
 				continue
 			}
+			withPop++
 			var sum float64
 			for _, v := range s.Pop.OneSite {
 				sum += v
@@ -223,6 +111,9 @@ func TestGroundStateAndPopulations(t *testing.T) {
 					sec.Irrep, sec.Spin, s.Index, sum, s.PS/100)
 			}
 		}
+	}
+	if withPop == 0 {
+		t.Fatal("no fixture state carries a population (regenerate the fixture with -mo)")
 	}
 }
 
@@ -597,11 +488,23 @@ func TestDIPMatchedIntegrals(t *testing.T) {
 // A full diagonalization has no Lanczos convergence caveat, so — unlike the DIP gate —
 // weak satellites are legitimate eigenvalues too; the pole-strength floor here only keeps
 // the comparison to lines the reference actually prints.
+//
+// The same gate covers ADC(2)x (-order 2) against theADCcode's ADC2IPx:
+// testdata/reference/h2o_dzp.sip.adc2x.ADC.out, same integrals and deck with ADC2IPx in
+// place of NDADC3IP and `&self-energy two`. ADC2IPx builds ND_ADC3_matrix in mode 2,
+// which sets third_order = 0 and so never subtracts Σ (nd_adc3_matrix.cpp:118, :79): the
+// matching ADCgo run has no static self-energy, which is NOT the CLI's -order 2 default
+// (-sigma auto = Σ(∞)). The &self-energy keyword is only there because Σ(∞) needs the VV|VV
+// integrals ADC2IPx does not load (IXSET aborts); the eigenvalues are identical under
+// `two` and `three`.
+//
+// theADCcode has no DIP-ADC(3), no ADC(2,2) and no DIP above second order, so these two
+// SIP schemes and TestDIPMatchedIntegrals are every scheme it can check; ADC(2,2) is
+// gated against Prema's oracle instead (TestADC22PremaOracle).
 
 const (
 	sipMatchedPSFloor = 0.1  // %, the deck's own print threshold (&eigen ps 0.1)
 	sipMatchedTolEV   = 1e-5 // eV; ~20x the observed worst deviation (5e-7 eV = the print precision)
-	sipMatchedMinScan = 60   // sanity floor (70 lines qualify at ps >= 0.1 %)
 )
 
 var (
@@ -649,59 +552,241 @@ func TestSIPMatchedReference(t *testing.T) {
 		}
 		t.Fatalf("read matched fcidump: %v", err)
 	}
-	refPath := testdata(filepath.Join("reference", "h2o_dzp.sip.ADC.out"))
-	if _, err := os.Stat(refPath); err != nil {
-		t.Skipf("SIP reference unavailable: %v", err)
-	}
-	refs := parseSIPRef(t, refPath)
-	if len(refs) == 0 {
-		t.Fatal("no reference states parsed")
-	}
-
 	nocc := mp.NOcc(d)
 	eps := mp.OrbitalEnergies(d, nocc)
 	be := backend.Gonum{}
 	ints := integrals.New(d, nocc, d.OrbSym)
 
-	// ADCgo's OWN Σ(∞) — no reference values injected. theADCcode's iteration settings are used
-	// so the truncated resolvent matches its own (converging tighter would leave the ~1e-6
-	// truncation difference and shift the lines by ~0.005 meV).
-	sig, err := selfenergy.Static(ints, eps, nocc, d.NORB, selfenergy.Infinite,
-		selfenergy.TheADCcodeDefaults)
-	if err != nil {
-		t.Fatalf("Σ(∞): %v", err)
-	}
-
-	scanned, worst := 0, 0.0
-	for sym := range 4 {
-		space := sip.NewSpace(nocc, d.NORB, d.OrbSym, sym)
-		mx := sip.New(space, ints, eps, 3, be) // ndadc3ip == order 3
-		mx.SetStaticSelfEnergy(sig.Func())
-		res := lanczos.SolveDense(mx, be)
-		for _, r := range refs {
-			if r.sym != sym+1 || r.ps < sipMatchedPSFloor {
-				continue
+	for _, tc := range []struct {
+		name    string
+		ref     string // under testdata/reference
+		order   int    // sip.New order
+		sigma   bool   // subtract ADCgo's own Σ(∞), as NDADC3IP does
+		minScan int    // sanity floor on reference lines at ps >= sipMatchedPSFloor
+	}{
+		{"ndadc3ip", "h2o_dzp.sip.ADC.out", 3, true, 60},       // 70 lines qualify
+		{"adc2ipx", "h2o_dzp.sip.adc2x.ADC.out", 2, false, 65}, // 76 lines qualify
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			refPath := testdata(filepath.Join("reference", tc.ref))
+			if _, err := os.Stat(refPath); err != nil {
+				t.Skipf("SIP reference unavailable: %v", err)
 			}
-			best := math.Inf(1)
-			for _, v := range res.Values {
-				if de := math.Abs(v*au2eV - r.energy); de < best {
-					best = de
+			refs := parseSIPRef(t, refPath)
+			if len(refs) == 0 {
+				t.Fatal("no reference states parsed")
+			}
+
+			var sig func(i, j int) float64
+			if tc.sigma {
+				// ADCgo's OWN Σ(∞) — no reference values injected. theADCcode's iteration
+				// settings are used so the truncated resolvent matches its own (converging
+				// tighter would leave the ~1e-6 truncation difference and shift the lines by
+				// ~0.005 meV).
+				s, err := selfenergy.Static(ints, eps, nocc, d.NORB, selfenergy.Infinite,
+					selfenergy.TheADCcodeDefaults)
+				if err != nil {
+					t.Fatalf("Σ(∞): %v", err)
+				}
+				sig = s.Func()
+			}
+
+			scanned, worst := 0, 0.0
+			for sym := range 4 {
+				space := sip.NewSpace(nocc, d.NORB, d.OrbSym, sym)
+				mx := sip.New(space, ints, eps, tc.order, be)
+				if sig != nil {
+					mx.SetStaticSelfEnergy(sig)
+				}
+				res := lanczos.SolveDense(mx, be)
+				for _, r := range refs {
+					if r.sym != sym+1 || r.ps < sipMatchedPSFloor {
+						continue
+					}
+					best := math.Inf(1)
+					for _, v := range res.Values {
+						if de := math.Abs(v*au2eV - r.energy); de < best {
+							best = de
+						}
+					}
+					scanned++
+					if best > worst {
+						worst = best
+					}
+					if best > sipMatchedTolEV {
+						t.Errorf("sym%d ref %.6f eV (ps %.2f%%): nearest ADCgo eigenvalue off by %.4f meV (> %.4f)",
+							sym+1, r.energy, r.ps, best*1e3, sipMatchedTolEV*1e3)
+					}
 				}
 			}
-			scanned++
-			if best > worst {
-				worst = best
+			if scanned < tc.minScan {
+				t.Errorf("only scanned %d reference lines, want >= %d", scanned, tc.minScan)
 			}
-			if best > sipMatchedTolEV {
-				t.Errorf("sym%d ref %.6f eV (ps %.2f%%): nearest ADCgo eigenvalue off by %.4f meV (> %.4f)",
-					sym+1, r.energy, r.ps, best*1e3, sipMatchedTolEV*1e3)
+			t.Logf("SIP matched gate (%s): %d reference lines, worst deviation %.4f meV",
+				tc.name, scanned, worst*1e3)
+		})
+	}
+}
+
+// TestADC22PremaOracle gates ADC(2,2)f against Prema's 1h-ADC(2,2)F oracle, the code
+// behind Kolorenč & Averbukh, JCP 152, 214107 (2020): H2O aug-cc-pVDZ, MOLCAS C2v, O 1s
+// frozen, no static self-energy. The oracle run ships unmodified in
+// examples/ADC22.H2O.tar.bz2 and is read from the archive. ADCgo runs on
+// examples/ADC22_H2O/h2o_apvdz.fcidump, the same molecule, basis and frozen core.
+//
+// Each adc1h22F.<n>/mainvecs.dat lists a subset of the roots of the fully diagonalized
+// irrep, each under its 1-based root number. Root k is compared with ADCgo's k-th
+// eigenvalue of the same irrep, so a missing or extra state anywhere below it fails
+// the gate, not just a shifted energy. All 371 listed roots (up to ~77 eV, root 298)
+// are checked, the a2 irrep included: it has no 1h configuration, but its 2h1p/3h2p
+// block is still part of the oracle's output.
+//
+// Pole strengths are not compared: the oracle's spectroscopic factor is ~1.8 % larger
+// by a per-1h-orbital factor (a different definition; ADCgo reports the raw squared 1h
+// weight).
+const (
+	premaOracle     = "ADC22.H2O.tar.bz2"
+	premaFCIDUMP    = "ADC22_H2O/h2o_apvdz.fcidump"
+	premaTolHa      = 1e-7 // ~2.7 µeV; ~5x the observed worst (1.8e-8 Ha = 0.0005 meV)
+	premaWantStates = 371
+)
+
+// premaIrrep maps the oracle's MOLCAS C2v irrep (a1 b1 b2 a2) to ADCgo's 0-based
+// FCIDUMP irrep (a1 a2 b1 b2).
+var premaIrrep = map[int]int{1: 0, 2: 2, 3: 3, 4: 1}
+
+type premaRoot struct {
+	root int     // 1-based root number within the irrep
+	e    float64 // Hartree
+}
+
+type premaIrrepRef struct {
+	dim   int // "# configs =" in configs.dat: the full ADC(2,2) dimension
+	roots []premaRoot
+}
+
+var (
+	rePremaDir   = regexp.MustCompile(`adc1h22F\.(\d)/(mainvecs|configs)\.dat$`)
+	rePremaRoot  = regexp.MustCompile(`^\s*(\d+)\s+(-?\d\.\d+E[+-]\d+)\s`)
+	rePremaConfs = regexp.MustCompile(`^#\s*configs\s*=\s*(\d+)`)
+)
+
+func examples(name string) string { return filepath.Join("..", "..", "..", "examples", name) }
+
+// readPremaOracle parses every irrep's mainvecs.dat and configs.dat header straight
+// out of the oracle tarball, keyed by MOLCAS irrep.
+func readPremaOracle(t *testing.T) map[int]*premaIrrepRef {
+	t.Helper()
+	f, err := os.Open(examples(premaOracle))
+	if err != nil {
+		t.Skipf("Prema oracle unavailable: %v", err)
+	}
+	defer f.Close()
+	out := map[int]*premaIrrepRef{}
+	tr := tar.NewReader(bzip2.NewReader(f))
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("read %s: %v", premaOracle, err)
+		}
+		m := rePremaDir.FindStringSubmatch(hdr.Name)
+		if m == nil {
+			continue
+		}
+		irrep, _ := strconv.Atoi(m[1])
+		ref := out[irrep]
+		if ref == nil {
+			ref = &premaIrrepRef{}
+			out[irrep] = ref
+		}
+		sc := bufio.NewScanner(tr)
+		sc.Buffer(make([]byte, 1<<20), 1<<24) // mainvecs rows carry ~170 coefficients
+		for sc.Scan() {
+			ln := sc.Text()
+			if m[2] == "configs" {
+				if c := rePremaConfs.FindStringSubmatch(ln); c != nil {
+					ref.dim, _ = strconv.Atoi(c[1])
+					break
+				}
+				continue
+			}
+			if r := rePremaRoot.FindStringSubmatch(ln); r != nil {
+				k, _ := strconv.Atoi(r[1])
+				e, _ := strconv.ParseFloat(r[2], 64)
+				ref.roots = append(ref.roots, premaRoot{root: k, e: e})
 			}
 		}
+		if err := sc.Err(); err != nil {
+			t.Fatalf("%s: %v", hdr.Name, err)
+		}
 	}
-	if scanned < sipMatchedMinScan {
-		t.Errorf("only scanned %d reference lines, want >= %d", scanned, sipMatchedMinScan)
+	return out
+}
+
+func TestADC22PremaOracle(t *testing.T) {
+	if testing.Short() {
+		// ~7 min on 4 cores (the irreps run in parallel), dominated by gonum's dsytrd.
+		t.Skip("four dense ADC(2,2) diagonalizations of dim ~7.3k; -short skips it")
 	}
-	t.Logf("SIP matched gate: %d reference lines, worst deviation %.4f meV", scanned, worst*1e3)
+	oracle := readPremaOracle(t)
+	if len(oracle) != len(premaIrrep) {
+		t.Fatalf("oracle has %d irreps, want %d", len(oracle), len(premaIrrep))
+	}
+	var nStates int
+	for irrep, ref := range oracle {
+		if ref.dim == 0 || len(ref.roots) == 0 {
+			t.Fatalf("oracle irrep %d: dim %d, %d roots parsed", irrep, ref.dim, len(ref.roots))
+		}
+		nStates += len(ref.roots)
+	}
+	if nStates != premaWantStates {
+		t.Fatalf("parsed %d oracle roots, want %d", nStates, premaWantStates)
+	}
+
+	d, err := fcidump.ReadFile(examples(premaFCIDUMP))
+	if err != nil {
+		t.Skipf("ADC(2,2) H2O FCIDUMP unavailable: %v", err)
+	}
+	nocc := mp.NOcc(d)
+	eps := mp.OrbitalEnergies(d, nocc)
+	ints := integrals.New(d, nocc, d.OrbSym)
+
+	for molcas := 1; molcas <= len(premaIrrep); molcas++ {
+		ref, sym := oracle[molcas], premaIrrep[molcas]
+		t.Run(fmt.Sprintf("irrep%d", molcas), func(t *testing.T) {
+			t.Parallel()
+			space := sip.NewSpace22(nocc, d.NORB, d.OrbSym, sym)
+			if got := space.Size(); got != ref.dim {
+				t.Fatalf("ADC(2,2) dimension %d, oracle %d", got, ref.dim)
+			}
+			mx := sip.New(space, ints, eps, sip.Order22, backend.Gonum{})
+			mx.SetVariant(sip.VariantF)
+			a := mx.BuildMatrix()
+			var es mat.EigenSym
+			if !es.Factorize(mat.NewSymDense(a.Rows, a.Data), false) {
+				t.Fatal("eigendecomposition did not converge")
+			}
+			vals := es.Values(nil) // ascending
+
+			var worst float64
+			for _, r := range ref.roots {
+				if r.root > len(vals) {
+					t.Fatalf("oracle root %d beyond the %d ADCgo roots", r.root, len(vals))
+				}
+				de := math.Abs(vals[r.root-1] - r.e)
+				worst = max(worst, de)
+				if de > premaTolHa {
+					t.Errorf("root %d: ADCgo %.6f eV, oracle %.6f eV (Δ %.4f meV)",
+						r.root, vals[r.root-1]*au2eV, r.e*au2eV, de*au2eV*1e3)
+				}
+			}
+			t.Logf("MOLCAS irrep %d (ADCgo sym %d, dim %d): %d roots, worst %.4f meV",
+				molcas, sym, ref.dim, len(ref.roots), worst*au2eV*1e3)
+		})
+	}
 }
 
 // SIP cross-validation: ADCgo's IP-ADC(2)/(3) vs pyscf's IP-ADC on *matched*
