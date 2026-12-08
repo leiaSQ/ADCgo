@@ -5,9 +5,11 @@ import (
 	"math"
 	"math/rand"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1364,4 +1366,57 @@ func TestBandEigRejectsNonFinite(t *testing.T) {
 			bandSymDiagFastOpts(bs, bandEigOpts{topRows: 7, botRows: 7, gemm: tc.gemm})
 		}()
 	}
+}
+
+// TestBandEigScaleFactorsStayNormal is the regression gate for the chase's underflow rescale. The
+// Fortran rescales every 64 columns and by 2^64 once, which at half-bandwidth 32 and dim 120000
+// let the smallest d fall below 2^-1022 by column 2368 and returned NaN for every eigenvalue (H200
+// job 16351842). Here, at dim 40000 and half-bandwidth 64, the old schedule underflowed by column
+// 512; the reduction is stopped at column 768 through the checkpoint hook and its saved state
+// inspected: every band entry finite and every pending d far above the subnormal range.
+func TestBandEigScaleFactorsStayNormal(t *testing.T) {
+	if testing.Short() {
+		t.Skip("dim 40000 chase to column 768: ~10 s")
+	}
+	const dim, band, stopAt = 40000, 64, 768
+	rng := rand.New(rand.NewSource(20261208))
+	bs := newBandStorage(dim, band)
+	for j := 0; j < dim; j++ {
+		for i := 0; i <= band && j+i < dim; i++ {
+			bs.set(j, i, rng.NormFloat64())
+		}
+	}
+	saved := bandEigProgressEvery
+	bandEigProgressEvery = 64
+	t.Cleanup(func() { bandEigProgressEvery = saved })
+	var stop atomic.Bool
+	path := filepath.Join(t.TempDir(), "chase.eig")
+	_, _, _, interrupted := bandSymDiagFastOpts(bs, bandEigOpts{
+		ckpt: &bandEigCkpt{path: path, stop: &stop},
+		progress: func(col, cols int, _ time.Duration) {
+			if col >= stopAt && col < cols {
+				stop.Store(true)
+			}
+		},
+	})
+	if !interrupted {
+		t.Fatal("the reduction did not stop at the requested column")
+	}
+	st, err := readBandEigCheckpoint(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if i := firstNonFinite(st.A); i >= 0 {
+		t.Fatalf("band entry %d (row %d) is %g at column %d", i, i/st.Mb+1, st.A[i], st.K)
+	}
+	smallest := math.Inf(1)
+	for _, v := range st.D[st.K-1:] { // d of the columns the chase has not finished
+		smallest = math.Min(smallest, v)
+	}
+	// Each rescale returns d to [2^-64, 1); the margin covers the decay since the last one.
+	if !(smallest >= 0x1p-400) {
+		t.Fatalf("smallest pending d is %g (2^%.1f) at column %d; the rescale is not keeping up",
+			smallest, math.Log2(smallest), st.K)
+	}
+	t.Logf("column %d: smallest pending d 2^%.1f", st.K, math.Log2(smallest))
 }
