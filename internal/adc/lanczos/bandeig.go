@@ -956,6 +956,17 @@ func bnd2td(za *zAccum, n, mb int, a, d, e, e2 []float64, pool *parallel.FixedPo
 	defer func() { report(cols) }()
 
 	m1 := mb - 1
+	// rescaleEvery is how many columns pass between underflow rescales. The Fortran's 64 assumes
+	// d cannot fall far in that time, and it can: every rotation multiplies a d by a factor in
+	// [1/2, 1), and a d that the chase keeps swapping forward is hit by up to m1-1 rotations per
+	// column. A random half-bandwidth-32 matrix of dim 120000 took the smallest d below 2^-141
+	// within 64 columns and, since one rescale only returns 64 bits, under 2^-1022 by column 2368;
+	// the scaled band entries overflowed and every eigenvalue came back NaN. The interval is
+	// therefore capped so that m1-1 bits per column cannot exceed ~800 bits between rescales,
+	// which with the multi-step rescale below keeps d above 2^-864. Rescaling is multiplication by
+	// powers of two, exact while nothing is subnormal, so how often it runs does not change a bit
+	// of the result; m1 <= 13 keeps the Fortran's 64.
+	rescaleEvery := max(1, min(64, 800/max(m1-1, 1)))
 	switch {
 	case m1 < 1: // m1-1 < 0  → label 900: diagonal only
 		for j := 1; j <= n; j++ {
@@ -1112,8 +1123,8 @@ func bnd2td(za *zAccum, n, mb int, a, d, e, e2 []float64, pool *parallel.FixedPo
 					}
 				}
 			}
-			// Periodic underflow rescale every 64 columns (bnd2td.f:124-145).
-			if k%64 == 0 {
+			// Periodic underflow rescale (bnd2td.f:124-145), every rescaleEvery columns.
+			if k%rescaleEvery == 0 {
 				// MARKS ARE LOAD-BEARING. The scale ops below touch pairwise-distinct columns, so
 				// they commute among themselves — but not with the NEXT chase's rotations, which act
 				// on those same columns. Nothing between the last chase's mark and here closes the
@@ -1127,21 +1138,33 @@ func bnd2td(za *zAccum, n, mb int, a, d, e, e2 []float64, pool *parallel.FixedPo
 					if d[j-1] >= dmin {
 						continue
 					}
+					// The Fortran multiplies d by 2^64 once. When d has fallen more than 64 bits
+					// since the last rescale that leaves it below dmin, and the deficit carries into
+					// the next window and grows. steps is how many 2^64 factors bring d back to
+					// [dmin, 1); they are applied as ONE power of two per column, so z still gets a
+					// single scale op per column per rescale (the commuting argument above needs the
+					// columns pairwise distinct). With steps == 1 every factor is the Fortran's own.
+					steps := 0
+					for v := d[j-1]; v < dmin && v > 0; v /= dmin {
+						steps++
+					}
+					fr := math.Ldexp(1, -32*steps) // dminrt^steps
+					fd := math.Ldexp(1, -64*steps) // dmin^steps
 					maxl := max(1, mb+1-j)
 					for l := maxl; l <= m1; l++ {
-						setA(j, l, dminrt*A(j, l))
+						setA(j, l, fr*A(j, l))
 					}
 					if j != n {
 						maxl2 := min(m1, n-j)
 						for l := 1; l <= maxl2; l++ {
 							i1 := j + l
 							i2 := mb - l
-							setA(i1, i2, dminrt*A(i1, i2))
+							setA(i1, i2, fr*A(i1, i2))
 						}
 					}
-					za.scale(j, dminrt)
-					setA(j, mb, dmin*A(j, mb))
-					d[j-1] = d[j-1] / dmin
+					za.scale(j, fr)
+					setA(j, mb, fd*A(j, mb))
+					d[j-1] = d[j-1] / fd
 				}
 				za.mark()
 			}
