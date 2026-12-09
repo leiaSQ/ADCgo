@@ -300,20 +300,21 @@ func promptGrouping(w io.Writer, in *bufio.Scanner, columns []string) []spectrum
 	return sites
 }
 
-// promptInitial asks which site is the initial ionization site, defaulting to
-// def (falling back to the first site if def is not one of them).
+// promptInitial asks for the initial ionization site(s), defaulting to def
+// (falling back to the first site if def does not resolve). The answer is one
+// site, a comma list, or "all"; it is returned as typed once
+// spectrum.ResolveInitialSites accepts it, and the builder resolves it again.
 func promptInitial(w io.Writer, in *bufio.Scanner, sites []spectrum.Site, def string) string {
 	names := make([]string, len(sites))
-	has := make(map[string]bool, len(sites))
 	for i, s := range sites {
 		names[i] = s.Name
-		has[s.Name] = true
 	}
-	if !has[def] && len(names) > 0 {
+	if _, err := spectrum.ResolveInitialSites(def, sites); err != nil && len(names) > 0 {
 		def = names[0]
 	}
 	for {
-		fmt.Fprintf(w, "\nSites: %s\nInitial ionization site? [%s]: ", strings.Join(names, ", "), def)
+		fmt.Fprintf(w, "\nSites: %s\nInitial ionization site(s)? One site, a comma list, or %q for both/every direction [%s]: ",
+			strings.Join(names, ", "), spectrum.AllInitialSites, def)
 		if !in.Scan() {
 			return def
 		}
@@ -321,9 +322,10 @@ func promptInitial(w io.Writer, in *bufio.Scanner, sites []spectrum.Site, def st
 		if ans == "" {
 			return def
 		}
-		if has[ans] {
+		_, err := spectrum.ResolveInitialSites(ans, sites)
+		if err == nil {
 			return ans
 		}
-		fmt.Fprintf(w, "  %q is not a site\n", ans)
+		fmt.Fprintf(w, "  %v\n", err)
 	}
 }

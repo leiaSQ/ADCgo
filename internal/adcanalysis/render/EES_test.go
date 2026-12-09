@@ -87,7 +87,7 @@ func TestElectronSpectrumPartialBranching(t *testing.T) {
 	// them, total = both. The partial spectrum should be ~half the total.
 	finLines := []Line{
 		{Energy: 20, Intensity: 1, Channel: "ICD"},
-		{Energy: 20, Intensity: 1, Channel: "Auger"},
+		{Energy: 20, Intensity: 1, Channel: "Meitner-Auger"},
 	}
 	sFinTot := Envelope(finLines, g, EnvelopeOptions{Sigma: SigmaFromFWHM(1.0)})
 	sFinNum := Envelope(finLines, g, EnvelopeOptions{Sigma: SigmaFromFWHM(1.0), Channels: map[string]bool{"ICD": true}})

@@ -61,7 +61,7 @@ type AtomGroup struct {
 
 // Site is a user-defined decay unit: a named group of one or more popana
 // population columns (the OneSite atom names like "O", "H1"). It is the unit
-// channels are resolved against — Auger@A, ICD:A->B, ETMD between sites.
+// channels are resolved against — Meitner-Auger@A, ICD:A->B, ETMD(2):A->B, ETMD(3)@A.
 //
 // Grouping several columns into one Site folds the two-hole weight *between*
 // those columns into the Site's one-site total. That fold is exactly what lets
@@ -82,7 +82,7 @@ type AtomGroup struct {
 // config with one hole on an active column and one on a Passive column counts at
 // half weight, and a config with both holes on Passive columns drops out
 // entirely. This expresses "ionize this unit but only credit the holes that
-// stay on the heavy atom" — e.g. a water Site {O, ~H1, ~H2} whose Auger weight
+// stay on the heavy atom" — e.g. a water Site {O, ~H1, ~H2} whose Meitner-Auger weight
 // counts the O-localized holes but discounts the hydrogens. See classify.Discount.
 type Site struct {
 	Name    string
@@ -93,9 +93,10 @@ type Site struct {
 // Channel is the contribution of a single decay channel to one state's
 // intensity. Name is a stable, human-readable label:
 //
-//	"Auger@O"     both holes on the initial atom A (local Auger)
-//	"ICD:O->H1"   one hole on A, one on neighbour B (interatomic Coulombic decay)
-//	"ETMD"        no hole on A (electron-transfer-mediated decay / spectator)
+//	"Meitner-Auger@O"  both holes on the initial atom A (local Meitner-Auger)
+//	"ICD:O->H1"        one hole on A, one on neighbour B (interatomic Coulombic decay)
+//	"ETMD(2):O->H1"    both holes on one neighbour B (two-centre electron-transfer-mediated decay)
+//	"ETMD(3)@O"        the holes on two neighbours B, C (three-centre ETMD), summed over pairs
 //
 // Weight is the two-hole population routed to that channel, which in v1 is the
 // per-channel intensity used to build the stick spectrum.

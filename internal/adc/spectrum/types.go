@@ -1,8 +1,8 @@
 // Package spectrum turns solved ADCgo sectors into the decay-channel stick
 // spectrum JSON. It absorbs the classify + spectrum layer of the sibling tool
 // ADCanalysis: each dicationic (DIP) state's atom-resolved two-hole population is
-// routed onto named decay channels (Auger / ICD / ETMD) relative to a chosen
-// initial core-ionized site, and flattened into one stick per (state, channel).
+// routed onto named decay channels (Meitner-Auger / ICD / ETMD) relative to the
+// chosen initial core-ionized site(s), and flattened into one stick per (state, channel).
 // Single-ionization (SIP) states flatten per occupied orbital instead.
 //
 // The emitted JSON matches ADCanalysis's schema field-for-field (Meta / Channels
@@ -12,9 +12,11 @@
 // round-trip.
 package spectrum
 
+import "strings"
+
 // Site is a user-defined decay unit: a named group of one or more population
 // columns (the analyze.Pop atom names like "O", "H1"). It is the unit channels
-// are resolved against — Auger@A, ICD:A->B, ETMD between sites.
+// are resolved against — Meitner-Auger@A, ICD:A->B, ETMD(2):A->B, ETMD(3)@A.
 //
 // Grouping several columns into one Site folds the two-hole weight *between*
 // those columns into the Site's one-site total. That fold is what lets ETMD(2)
@@ -35,7 +37,8 @@ type Site struct {
 }
 
 // Channel is the contribution of a single decay channel to one state's
-// intensity: a stable label ("Auger@O", "ICD:O->H1", "ETMD(2)", "ETMD(3)") and
+// intensity: a stable label ("Meitner-Auger@O", "ICD:O->H1", "ETMD(2):O->H1",
+// "ETMD(3)@O") and
 // the two-hole population routed to it.
 type Channel struct {
 	Name   string
@@ -65,11 +68,23 @@ func (r Row) Sum() float64 {
 	return s
 }
 
-// Ionization records the initial core-ionized site (and optionally the specific
-// orbital) that channels are defined relative to.
+// Ionization records the initial core-ionized site(s) (and optionally the
+// specific orbital) that channels are defined relative to. Atom is the site, or
+// the comma-joined list when there are several; Atoms lists them individually
+// and is set only then, so a single-site document is unchanged.
 type Ionization struct {
-	Atom    string `json:"atom"`
-	Orbital string `json:"orbital,omitempty"`
+	Atom    string   `json:"atom"`
+	Atoms   []string `json:"atoms,omitempty"`
+	Orbital string   `json:"orbital,omitempty"`
+}
+
+// newIonization records the resolved initial sites in the Meta header.
+func newIonization(initials []string, orbital string) Ionization {
+	ion := Ionization{Atom: strings.Join(initials, ","), Orbital: orbital}
+	if len(initials) > 1 {
+		ion.Atoms = initials
+	}
+	return ion
 }
 
 // Meta is the run-level header of the spectrum. Fields that were not supplied

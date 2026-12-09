@@ -190,7 +190,7 @@ func TestFanoDocumentSchema(t *testing.T) {
 	}
 
 	// The channel record's own schema.
-	cb, err := json.Marshal(FanoChannel{Name: "Auger@O", Share: 0.5})
+	cb, err := json.Marshal(FanoChannel{Name: "Meitner-Auger@O", Share: 0.5})
 	if err != nil {
 		t.Fatal(err)
 	}
