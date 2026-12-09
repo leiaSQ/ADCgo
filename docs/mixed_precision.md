@@ -80,6 +80,8 @@ Every row converges to the float64 roots (largest difference 3e-6 meV).
   block in both orientations.
 - `diag=host` exists for the model only; a backend unit takes the whole apply.
 - One backend per sector: no `-mgpu`, and the GPU backends have no unit.
-- The `qant` unit (Q.ANT native computing toolkit) passes goHPC's tests against the
-  toolkit's CPU backend. It has not been run on hardware, nor under ADCgo.
+- The `qant` unit (Q.ANT native computing toolkit, `go build -tags qant`) has run against
+  the toolkit's CPU backend only: goHPC's tests pass, and the water example above gives
+  the same counts as the bfloat16 unit and the float64 roots to 5e-8 Ha. It has not been
+  run on photonic hardware.
 - Tested on DIP-ADC(2); `go test ./internal/adc/lanczos/ -run MixedPrecision`.
