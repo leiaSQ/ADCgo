@@ -39,11 +39,12 @@ func TestClassifyRoutesPopulation(t *testing.T) {
 	chs := Classify("O", h2oGroups, firstStateRow(), DefaultOptions())
 
 	want := map[string]float64{
-		"Auger@O":   0.8065,
-		"ICD:O->H1": 0.0131,
-		"ICD:O->H2": 0.0131,
-		"ETMD(2)":   0.0004 + 0.0004, // both H one-site: both holes on one neighbour
-		"ETMD(3)":   0.0002,          // H1/H2 two-site: holes on two neighbours
+		"Meitner-Auger@O": 0.8065,
+		"ICD:O->H1":       0.0131,
+		"ICD:O->H2":       0.0131,
+		"ETMD(2):O->H1":   0.0004, // H1 one-site: both holes on that neighbour
+		"ETMD(2):O->H2":   0.0004,
+		"ETMD(3)@O":       0.0002, // H1/H2 two-site: holes on two neighbours
 	}
 	if len(chs) != len(want) {
 		t.Fatalf("got %d channels %+v, want %d", len(chs), chs, len(want))
@@ -74,10 +75,12 @@ func TestClassifyConservesWeight(t *testing.T) {
 	}
 }
 
-// Canonical order: Auger@A first, ICDs in site order, then ETMD(2), ETMD(3).
+// Canonical order: Meitner-Auger@A first, ICDs in site order, then ETMD(2) in
+// site order, then ETMD(3).
 func TestClassifyCanonicalOrder(t *testing.T) {
 	chs := Classify("O", h2oGroups, firstStateRow(), Options{IncludeZero: true})
-	wantOrder := []string{"Auger@O", "ICD:O->H1", "ICD:O->H2", "ETMD(2)", "ETMD(3)"}
+	wantOrder := []string{"Meitner-Auger@O", "ICD:O->H1", "ICD:O->H2",
+		"ETMD(2):O->H1", "ETMD(2):O->H2", "ETMD(3)@O"}
 	if len(chs) != len(wantOrder) {
 		t.Fatalf("got %d channels, want %d: %+v", len(chs), len(wantOrder), chs)
 	}
@@ -89,12 +92,12 @@ func TestClassifyCanonicalOrder(t *testing.T) {
 }
 
 // A different initial atom re-routes the same row: H1-initiated decay turns the
-// O/H1 weight into ICD:H1->O and folds the O one-site weight into ETMD.
+// O/H1 weight into ICD:H1->O and the O one-site weight into ETMD(2):H1->O.
 func TestClassifyDifferentInitialAtom(t *testing.T) {
 	chs := Classify("H1", h2oGroups, firstStateRow(), DefaultOptions())
 
-	if w, ok := weightOf(chs, "Auger@H1"); !ok || math.Abs(w-0.0004) > eps {
-		t.Errorf("Auger@H1 = %.6f (ok=%v), want 0.0004", w, ok)
+	if w, ok := weightOf(chs, "Meitner-Auger@H1"); !ok || math.Abs(w-0.0004) > eps {
+		t.Errorf("Meitner-Auger@H1 = %.6f (ok=%v), want 0.0004", w, ok)
 	}
 	if w, ok := weightOf(chs, "ICD:H1->O"); !ok || math.Abs(w-0.0131) > eps {
 		t.Errorf("ICD:H1->O = %.6f (ok=%v), want 0.0131", w, ok)
@@ -102,14 +105,16 @@ func TestClassifyDifferentInitialAtom(t *testing.T) {
 	if w, ok := weightOf(chs, "ICD:H1->H2"); !ok || math.Abs(w-0.0002) > eps {
 		t.Errorf("ICD:H1->H2 = %.6f (ok=%v), want 0.0002", w, ok)
 	}
-	// ETMD(2) = O one-site + H2 one-site (both holes on one non-H1 site).
-	wantETMD2 := 0.8065 + 0.0004
-	if w, ok := weightOf(chs, "ETMD(2)"); !ok || math.Abs(w-wantETMD2) > eps {
-		t.Errorf("ETMD(2) = %.6f (ok=%v), want %.6f", w, ok, wantETMD2)
+	// ETMD(2):H1->B = B one-site, per neighbour B (both holes on one non-H1 site).
+	if w, ok := weightOf(chs, "ETMD(2):H1->O"); !ok || math.Abs(w-0.8065) > eps {
+		t.Errorf("ETMD(2):H1->O = %.6f (ok=%v), want 0.8065", w, ok)
 	}
-	// ETMD(3) = O/H2 two-site (holes on two non-H1 sites).
-	if w, ok := weightOf(chs, "ETMD(3)"); !ok || math.Abs(w-0.0131) > eps {
-		t.Errorf("ETMD(3) = %.6f (ok=%v), want 0.0131", w, ok)
+	if w, ok := weightOf(chs, "ETMD(2):H1->H2"); !ok || math.Abs(w-0.0004) > eps {
+		t.Errorf("ETMD(2):H1->H2 = %.6f (ok=%v), want 0.0004", w, ok)
+	}
+	// ETMD(3)@H1 = O/H2 two-site (holes on two non-H1 sites).
+	if w, ok := weightOf(chs, "ETMD(3)@H1"); !ok || math.Abs(w-0.0131) > eps {
+		t.Errorf("ETMD(3)@H1 = %.6f (ok=%v), want 0.0131", w, ok)
 	}
 }
 
@@ -121,11 +126,10 @@ func TestClassifyMinWeight(t *testing.T) {
 			t.Errorf("channel %q weight %.6f survived MinWeight=0.01", c.Name, c.Weight)
 		}
 	}
-	if _, ok := weightOf(chs, "ETMD(2)"); ok {
-		t.Errorf("ETMD(2) should have been dropped by MinWeight")
-	}
-	if _, ok := weightOf(chs, "ETMD(3)"); ok {
-		t.Errorf("ETMD(3) should have been dropped by MinWeight")
+	for _, name := range []string{"ETMD(2):O->H1", "ETMD(2):O->H2", "ETMD(3)@O"} {
+		if _, ok := weightOf(chs, name); ok {
+			t.Errorf("%s should have been dropped by MinWeight", name)
+		}
 	}
 	if len(chs) != 3 {
 		t.Errorf("got %d channels, want 3: %+v", len(chs), chs)
@@ -133,11 +137,11 @@ func TestClassifyMinWeight(t *testing.T) {
 }
 
 // MinFraction is relative to the row total (~0.8337 here). 0.5 keeps only
-// Auger@O (0.8065/0.8337 ~= 0.967).
+// Meitner-Auger@O (0.8065/0.8337 ~= 0.967).
 func TestClassifyMinFraction(t *testing.T) {
 	chs := Classify("O", h2oGroups, firstStateRow(), Options{MinFraction: 0.5})
-	if len(chs) != 1 || chs[0].Name != "Auger@O" {
-		t.Fatalf("MinFraction=0.5 gave %+v, want only Auger@O", chs)
+	if len(chs) != 1 || chs[0].Name != "Meitner-Auger@O" {
+		t.Fatalf("MinFraction=0.5 gave %+v, want only Meitner-Auger@O", chs)
 	}
 }
 
@@ -149,15 +153,14 @@ func TestClassifyIncludeZero(t *testing.T) {
 		TwoSite:  map[string]float64{"O/H1": 0.1179, "O/H2": 0.1179, "H1/H2": -0.0000},
 	}
 	chs := Classify("O", h2oGroups, row, Options{IncludeZero: true})
-	if len(chs) != 5 {
-		t.Fatalf("IncludeZero gave %d channels, want 5: %+v", len(chs), chs)
+	if len(chs) != 6 {
+		t.Fatalf("IncludeZero gave %d channels, want 6: %+v", len(chs), chs)
 	}
 	bare := Classify("O", h2oGroups, row, DefaultOptions())
-	if _, ok := weightOf(bare, "ETMD(2)"); ok {
-		t.Errorf("ETMD(2) (negative-rounding) should be dropped by default")
-	}
-	if _, ok := weightOf(bare, "ETMD(3)"); ok {
-		t.Errorf("ETMD(3) (negative-rounding) should be dropped by default")
+	for _, name := range []string{"ETMD(2):O->H1", "ETMD(2):O->H2", "ETMD(3)@O"} {
+		if _, ok := weightOf(bare, name); ok {
+			t.Errorf("%s (negative-rounding) should be dropped by default", name)
+		}
 	}
 }
 
@@ -199,15 +202,15 @@ func TestRegroupFoldsIntraSitePairs(t *testing.T) {
 }
 
 // Grouping reclassifies ETMD: with H1,H2 as one site, O-initiated decay sees the
-// former H1/H2 weight as ETMD(2) (both holes on the H unit), not ETMD(3).
+// former H1/H2 weight as ETMD(2):O->H (both holes on the H unit), not ETMD(3).
 func TestClassifyETMDWithGrouping(t *testing.T) {
 	row := Regroup(firstStateRow(), hSite)
 	chs := Classify("O", hSite, row, Options{IncludeZero: true})
 
-	if w, ok := weightOf(chs, "ETMD(2)"); !ok || math.Abs(w-(0.0004+0.0004+0.0002)) > eps {
-		t.Errorf("ETMD(2) = %.6f (ok=%v), want 0.0010", w, ok)
+	if w, ok := weightOf(chs, "ETMD(2):O->H"); !ok || math.Abs(w-(0.0004+0.0004+0.0002)) > eps {
+		t.Errorf("ETMD(2):O->H = %.6f (ok=%v), want 0.0010", w, ok)
 	}
-	if w, ok := weightOf(chs, "ETMD(3)"); ok {
+	if w, ok := weightOf(chs, "ETMD(3)@O"); ok {
 		t.Errorf("ETMD(3) should be absent with only one neighbour site, got %.6f", w)
 	}
 	if w, ok := weightOf(chs, "ICD:O->H"); !ok || math.Abs(w-0.0262) > eps {
@@ -217,16 +220,16 @@ func TestClassifyETMDWithGrouping(t *testing.T) {
 
 // With every column folded into one site, that site is the only place the two
 // holes can sit, so the sole possible channel is local Auger.
-func TestClassifySingleSiteOnlyAuger(t *testing.T) {
+func TestClassifySingleSiteOnlyMeitnerAuger(t *testing.T) {
 	water := []Site{{Name: "water", Members: []string{"O", "H1", "H2"}}}
 	row := Regroup(firstStateRow(), water)
 	chs := Classify("water", water, row, Options{IncludeZero: true})
 
 	if len(chs) != 1 {
-		t.Fatalf("got %d channels %+v, want exactly Auger@water", len(chs), chs)
+		t.Fatalf("got %d channels %+v, want exactly Meitner-Auger@water", len(chs), chs)
 	}
-	if w, ok := weightOf(chs, "Auger@water"); !ok || math.Abs(w-firstStateRow().Sum()) > eps {
-		t.Errorf("Auger@water = %.6f (ok=%v), want all weight %.6f", w, ok, firstStateRow().Sum())
+	if w, ok := weightOf(chs, "Meitner-Auger@water"); !ok || math.Abs(w-firstStateRow().Sum()) > eps {
+		t.Errorf("Meitner-Auger@water = %.6f (ok=%v), want all weight %.6f", w, ok, firstStateRow().Sum())
 	}
 }
 
@@ -274,9 +277,130 @@ func TestPassiveWaterDiscountsHydrogens(t *testing.T) {
 
 	want := 0.8065 + 0.0131/2 + 0.0131/2 // O full + two O/H halves
 	if len(chs) != 1 {
-		t.Fatalf("got %d channels %+v, want exactly Auger@water", len(chs), chs)
+		t.Fatalf("got %d channels %+v, want exactly Meitner-Auger@water", len(chs), chs)
 	}
-	if w, ok := weightOf(chs, "Auger@water"); !ok || math.Abs(w-want) > eps {
-		t.Errorf("Auger@water = %.6f (ok=%v), want %.6f", w, ok, want)
+	if w, ok := weightOf(chs, "Meitner-Auger@water"); !ok || math.Abs(w-want) > eps {
+		t.Errorf("Meitner-Auger@water = %.6f (ok=%v), want %.6f", w, ok, want)
+	}
+}
+
+// dimerSites is a two-fragment system with each fragment one site.
+var dimerSites = []Site{{Name: "A"}, {Name: "B"}}
+
+// dimerRow puts weight in every slot of a two-site system: both holes on A, both
+// on B, and one on each.
+func dimerRow() Row {
+	return Row{
+		OneSite: map[string]float64{"A": 0.30, "B": 0.20},
+		TwoSite: map[string]float64{"A/B": 0.50},
+	}
+}
+
+// Both initial sites give both directions of ICD and ETMD(2), each at half
+// weight, and the state's total is unchanged.
+func TestClassifyAllBothDirections(t *testing.T) {
+	chs := ClassifyAll([]string{"A", "B"}, dimerSites, dimerRow(), DefaultOptions())
+	want := map[string]float64{
+		"Meitner-Auger@A": 0.15, // A one-site, vacancy on A
+		"Meitner-Auger@B": 0.10, // B one-site, vacancy on B
+		"ICD:A->B":        0.25,
+		"ICD:B->A":        0.25,
+		"ETMD(2):A->B":    0.10, // B one-site, vacancy on A
+		"ETMD(2):B->A":    0.15, // A one-site, vacancy on B
+	}
+	if len(chs) != len(want) {
+		t.Fatalf("got %d channels %+v, want %d", len(chs), chs, len(want))
+	}
+	var sum float64
+	for _, c := range chs {
+		sum += c.Weight
+		w, ok := want[c.Name]
+		if !ok {
+			t.Errorf("unexpected channel %q", c.Name)
+			continue
+		}
+		if math.Abs(c.Weight-w) > eps {
+			t.Errorf("%s = %.6f, want %.6f", c.Name, c.Weight, w)
+		}
+	}
+	if d := math.Abs(sum - dimerRow().Sum()); d > eps {
+		t.Errorf("weights sum to %.6f, row total %.6f", sum, dimerRow().Sum())
+	}
+}
+
+// One initial site is exactly Classify: no share is applied.
+func TestClassifyAllSingleSiteIsClassify(t *testing.T) {
+	got := ClassifyAll([]string{"O"}, h2oGroups, firstStateRow(), DefaultOptions())
+	want := Classify("O", h2oGroups, firstStateRow(), DefaultOptions())
+	if len(got) != len(want) {
+		t.Fatalf("got %d channels, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("channel[%d] = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+}
+
+func TestResolveInitialSites(t *testing.T) {
+	for _, tc := range []struct {
+		spec string
+		want []string
+	}{
+		{"O", []string{"O"}},
+		{"O,H1", []string{"O", "H1"}},
+		{" H2 , O ,H2", []string{"H2", "O"}},
+		{"all", []string{"O", "H1", "H2"}},
+		{"ALL", []string{"O", "H1", "H2"}},
+	} {
+		got, err := ResolveInitialSites(tc.spec, h2oGroups)
+		if err != nil {
+			t.Errorf("%q: %v", tc.spec, err)
+			continue
+		}
+		if len(got) != len(tc.want) {
+			t.Errorf("%q = %v, want %v", tc.spec, got, tc.want)
+			continue
+		}
+		for i := range got {
+			if got[i] != tc.want[i] {
+				t.Errorf("%q = %v, want %v", tc.spec, got, tc.want)
+				break
+			}
+		}
+	}
+	for _, bad := range []string{"", " , ", "N", "O,N"} {
+		if _, err := ResolveInitialSites(bad, h2oGroups); err == nil {
+			t.Errorf("%q should be rejected", bad)
+		}
+	}
+}
+
+// The canonical list is family-major: every Meitner-Auger, then every ICD, then
+// every ETMD(2), then ETMD(3), and it names exactly what ClassifyAll can emit.
+func TestCanonicalChannelsFamilyMajor(t *testing.T) {
+	got := CanonicalChannels([]string{"A", "B"}, dimerSites)
+	want := []string{"Meitner-Auger@A", "Meitner-Auger@B", "ICD:A->B", "ICD:B->A",
+		"ETMD(2):A->B", "ETMD(2):B->A"}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("channel[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+	canon := make(map[string]bool, len(got))
+	for _, c := range got {
+		canon[c] = true
+	}
+	for _, c := range ClassifyAll([]string{"A", "B"}, dimerSites, dimerRow(), Options{IncludeZero: true}) {
+		if !canon[c.Name] {
+			t.Errorf("ClassifyAll emitted %q, not in CanonicalChannels", c.Name)
+		}
+	}
+	h2o := CanonicalChannels([]string{"O"}, h2oGroups)
+	if last := h2o[len(h2o)-1]; last != "ETMD(3)@O" {
+		t.Errorf("h2o canonical ends in %q, want ETMD(3)@O", last)
 	}
 }

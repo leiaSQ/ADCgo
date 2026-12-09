@@ -16,7 +16,7 @@ python scripts/fcidump/dump_fcidump.py --input examples/DIP_h2o/dump.in
 sbatch scripts/helix/runADCgo examples/DIP_h2o/dump.in
 ```
 
-## Auger-Meitner difference spectrum (dimer minus 2 x monomer)
+## Meitner-Auger difference spectrum (dimer minus 2 x monomer)
 
 Isolates what a dimer does that two isolated monomers cannot. Needs SIP **and** DIP, whole band, for
 both systems; the monomer must be a **counterpoise** fragment (partner ghosted) or the difference
@@ -86,36 +86,43 @@ by). Two flags decide whether the result means anything.
 ```sh
 # WRONG: no -group, so every ATOM is its own site
 adcgo -convert naph2.dip.json -dip -spectrum -mo naph2.mo.json -init-atom C1 -out bad.spec.json
-#   -> 38 channels (Auger@C1, ICD:C1->C2 ... ETMD(3)); ETMD(3) takes 91% of the weight
+#   -> dozens of channels (Meitner-Auger@C1, ICD:C1->C2 ... ETMD(3)@C1); ETMD(3) takes 91% of the weight
 
 # RIGHT: fold the atoms into the chemical units the channels are about
 A=C1,C2,C3,C4,C5,C6,C7,C8,C9,C10,H1,H2,H3,H4,H5,H6,H7,H8
 B=C11,C12,C13,C14,C15,C16,C17,C18,C19,C20,H9,H10,H11,H12,H13,H14,H15,H16
 adcgo -convert naph2.dip.json -dip -spectrum -mo naph2.mo.json \
       -group="A=$A" -group="B=$B" -init-atom A -out naph2.dip.frag.spec.json
-#   -> Auger@A / ICD:A->B / ETMD(2); naph2: 22% / 56% / 22% in the EES window
+#   -> Meitner-Auger@A / ICD:A->B / ETMD(2):A->B; naph2: 22% / 56% / 22% in the EES window
+
+# BOTH DIRECTIONS: each initial site at a 1/N share, total intensity unchanged
+adcgo -convert naph2.dip.json -dip -spectrum -mo naph2.mo.json \
+      -group="A=$A" -group="B=$B" -init-atom A,B -out naph2.dip.frag2.spec.json
+#   -> Meitner-Auger@A, @B / ICD:A->B, ICD:B->A / ETMD(2):A->B, ETMD(2):B->A
 ```
 
 The classifier routes each state by **where its two holes sit relative to the initially ionized
-site**: both on A = Auger, one on A one on B = ICD, both on one site != A = ETMD(2), two sites != A =
-ETMD(3). The default is *each population column its own site*, so with 36 atomic sites "two different
+site**: both on A = Meitner-Auger, one on A one on B = ICD, both on one site B != A = ETMD(2):A->B,
+two sites != A = ETMD(3)@A. The default is *each population column its own site*, so with 36 atomic sites "two different
 sites" is satisfied by almost every state and ETMD(3) swallows the spectrum. That 91% is an artefact
 of the site definition, not physics. With two sites ETMD(3) is structurally impossible.
 
 - `-init-atom` defaults to **"O"** and fails outright on a hydrocarbon ("initial site \"O\" is not one
-  of the defined sites"). With `-group` it takes a SITE name.
-- Free correctness check on a homodimer: `Auger@A` and `ETMD(2)` must be equal by the A<->B symmetry.
+  of the defined sites"). With `-group` it takes a SITE name, a comma list, or `all`.
+- One initial site gives one direction only. The populations cannot tell which fragment held the
+  vacancy, so `-init-atom A,B` resolves against both and weights each 1/N.
+- Free correctness check on a homodimer: `Meitner-Auger@A` and `ETMD(2):A->B` must be equal by the A<->B symmetry.
   naph2 gives 420.149 each.
 - `-point-group C2` records the point group in the spectrum meta, so `plotspec -panel-sym` can label
   irreps without `-irrep-labels`.
-- `plotspec -dip-family` collapses the channels onto Auger / ICD / ETMD for the figure, keeping three
+- `plotspec -dip-family` collapses the channels onto Meitner-Auger / ICD / ETMD for the figure, keeping three
   canonical hues; without it the shared key grows one row per atom pair and buries the panels.
 
-**Panel (c)'s one-site family is Auger + ETMD(2), not "Auger" alone.** "Both holes on one monomer" is
-Auger when they are on the initially ionized monomer and ETMD(2) when they are on the other, which is
+**Panel (c)'s one-site family is Meitner-Auger + ETMD(2), not "Meitner-Auger" alone.** "Both holes on one
+monomer" is Meitner-Auger when they are on the initially ionized monomer and ETMD(2) when they are on the other, which is
 exactly what the factor 2 on `-ref-scale` counts. The split is 1:1 and exact for a homodimer, so
 `-mode panel` with `-ref-sip/-ref-dip` draws them as separate curves (ETMD(2) dashed, because it
-coincides with Auger).
+coincides with Meitner-Auger).
 
 ### Visualizing the MOs (GaussView, Molden, Avogadro, Jmol, Multiwfn)
 

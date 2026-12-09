@@ -101,13 +101,13 @@ func main() {
 
 func run() error {
 	var (
-		mode         = flag.String("mode", "spectrum", "plot mode: \"spectrum\" (single DIP/SIP JSON via -in), \"tdm\" (transition-dipole spectrum from an adcgo -tdm JSON via -in), \"ees\" (electron-emission spectrum from -sip + -dip), \"panel\" (SIP/DIP sticks plus the electron spectrum; with -ref-sip/-ref-dip panel (c) decomposes into Auger-Meitner vs ICD), \"stack\" (energy-offset waterfall of several conformers' spectra), or \"ees-diff\" (one electron-emission spectrum minus a scaled reference one, e.g. dimer - 2x monomer)")
+		mode         = flag.String("mode", "spectrum", "plot mode: \"spectrum\" (single DIP/SIP JSON via -in), \"tdm\" (transition-dipole spectrum from an adcgo -tdm JSON via -in), \"ees\" (electron-emission spectrum from -sip + -dip), \"panel\" (SIP/DIP sticks plus the electron spectrum; with -ref-sip/-ref-dip panel (c) decomposes into Meitner-Auger vs ICD), \"stack\" (energy-offset waterfall of several conformers' spectra), or \"ees-diff\" (one electron-emission spectrum minus a scaled reference one, e.g. dimer - 2x monomer)")
 		sipPath      = flag.String("sip", "", "ees mode: single-ionization spectrum JSON (S_in)")
-		refSIP       = flag.String("ref-sip", "", "ees-diff and panel modes: the REFERENCE system's single-ionization spectrum JSON (e.g. the counterpoise monomer). In panel mode, setting this and -ref-dip turns panel (c) into the mechanism decomposition: the scaled non-interacting background as stacked Auger-Meitner (one-site) and ICD (two-site) bands, with the system drawn over them")
+		refSIP       = flag.String("ref-sip", "", "ees-diff and panel modes: the REFERENCE system's single-ionization spectrum JSON (e.g. the counterpoise monomer). In panel mode, setting this and -ref-dip turns panel (c) into the mechanism decomposition: the scaled non-interacting background as stacked Meitner-Auger (one-site) and ICD (two-site) bands, with the system drawn over them")
 		refDIP       = flag.String("ref-dip", "", "ees-diff and panel modes: the REFERENCE system's double-ionization spectrum JSON")
 		refScale     = flag.Float64("ref-scale", 2, "ees-diff and panel modes: multiplier on the reference electron spectrum before subtraction; 2 for a homodimer against one monomer")
 		refLabel     = flag.String("ref-label", "", "ees-diff mode: legend label for the scaled reference; default \"<scale>x reference\"")
-		dataPath     = flag.String("data", "", "ees-diff mode: also write the three curves (eps, system, scaled reference, difference) as TSV to this path. In panel mode with -ref-sip/-ref-dip, writes panel (c) as eps, system, Auger-Meitner, ICD, reference total, difference")
+		dataPath     = flag.String("data", "", "ees-diff mode: also write the three curves (eps, system, scaled reference, difference) as TSV to this path. In panel mode with -ref-sip/-ref-dip, writes panel (c) as eps, system, Meitner-Auger, ICD, reference total, difference")
 		refTwoSite   = flag.Bool("ref-twosite", false, "ees-diff mode: complete the non-interacting reference with the TWO-SITE final states (one hole per monomer), built by self-convolving -ref-sip. Without it the reference has only one-site channels and the residual conflates the missing two-site family with real interaction effects")
 		twoSiteW     = flag.Float64("twosite-weight", 0.5, "ees-diff mode: weight of the two-site term relative to ONE monomer's DIP; 0.5 is the non-interacting state count, and keeps -ref-scale 2 correct (see runEESDiff)")
 		twoSiteShift = flag.Float64("twosite-shift", 0, "ees-diff mode: energy added to each two-site final state (eV), the hole-hole Coulomb repulsion e^2/R. 0 is the strict R->inf limit; ~14.4/R(Angstrom) eV is the point-charge estimate, i.e. ~4.2 eV at naphthalene-dimer contact")
@@ -161,7 +161,7 @@ func run() error {
 		stackInset     = flag.Float64("stack-inset", 0.2, "stack mode: structure-inset width as a fraction of the energy axis; 0 draws no insets")
 		stackTitle     = flag.String("stack-title", "Conformer-resolved single-ionization spectra", "stack mode: figure title")
 	)
-	dipFamily := flag.Bool("dip-family", false, "panel mode: collapse the DIP decay channels onto their family -- Auger, ICD, ETMD -- for panels (b)/(c) and the shared key. `adcgo -convert -dip -spectrum -mo` classifies per atom pair, which on anything larger than a dimer of small molecules means dozens of channels and a key that buries the figure; this keeps the mechanism and three canonical hues")
+	dipFamily := flag.Bool("dip-family", false, "panel mode: collapse the DIP decay channels onto their family -- Meitner-Auger, ICD, ETMD -- for panels (b)/(c) and the shared key. `adcgo -convert -dip -spectrum -mo` classifies per atom pair, which on anything larger than a dimer of small molecules means dozens of channels and a key that buries the figure; this keeps the mechanism and three canonical hues")
 	panelSym := flag.Bool("panel-sym", false, "panel mode: group panels (a) and (b) by SYMMETRY -- the SIP sticks by irrep, the DIP sticks by spin multiplicity and irrep -- instead of by the channel labels carried in the spectrum. Reads each line's irrep/spin fields, so it works on a -bare spectrum that has no decay-channel decomposition at all (every stick sits in one \"states\" channel)")
 	irrepLabels := flag.String("irrep-labels", "", "panel mode with -panel-sym: comma-separated irrep names in irrep order, e.g. \"A,B\" for C2. Default is \"irrep N\" -- a spectrum JSON does not record the point group, so Mulliken labels cannot be inferred from it")
 	flag.Var(&stackEntries, "stack", "stack mode: add one trace as LABEL=PATH[@OFFSET], the offset in -offset-unit (repeatable); combines with -stack-manifest")
@@ -448,7 +448,7 @@ func run() error {
 
 	// Stable colour per channel: theory channels take palette slots in order;
 	// any experimental-only channel gets the next free slot. Matching channels
-	// (e.g. Auger@O in both) thus share a colour — dotted exp over solid theory.
+	// (e.g. Meitner-Auger@O in both) thus share a colour — dotted exp over solid theory.
 	colorIdx := map[string]int{}
 	for i, ch := range order {
 		colorIdx[ch] = i
@@ -865,7 +865,7 @@ func twoSiteLines(sip []specLine, weight, shift float64) []specLine {
 	return out
 }
 
-// runEESDiff plots sigma_sys(eps) - scale * sigma_ref(eps), the Auger-Meitner difference spectrum.
+// runEESDiff plots sigma_sys(eps) - scale * sigma_ref(eps), the Meitner-Auger difference spectrum.
 //
 // The intended use is a homodimer against its counterpoise monomer at scale = 2: what survives is
 // what the dimer does that two isolated monomers cannot.
@@ -877,7 +877,7 @@ func twoSiteLines(sip []specLine, weight, shift float64) []specLine {
 //
 //	(i)  the two-site (one-hole-per-monomer) channels, which are absent from the monomer by
 //	     construction -- this is normally the dominant residual and is where intermonomer
-//	     Auger-Meitner / ICD-type decay lives, and
+//	     Meitner-Auger / ICD-type decay lives, and
 //	(ii) genuine interaction effects on the one-site channels: level shifts, splittings, and the
 //	     redistribution of intensity.
 //
@@ -999,7 +999,7 @@ func runEESDiff(p eesDiffParams) error {
 	}
 
 	plt := plot.New()
-	plt.Title.Text = "Auger-Meitner difference spectrum"
+	plt.Title.Text = "Meitner-Auger difference spectrum"
 	plt.X.Label.Text = "Emitted electron kinetic energy (eV)"
 	plt.Y.Label.Text = "Intensity (envelope convolution)"
 	plt.X.Min, plt.X.Max = eGrid[0], eGrid[len(eGrid)-1]
@@ -1088,7 +1088,7 @@ type panelParams struct {
 	dpi                             int
 	// Reference system for panel (c)'s mechanism decomposition. When refSIP and
 	// refDIP are both set, panel (c) stops being a single curve and becomes the
-	// non-interacting background (Auger-Meitner + ICD) with the system drawn over it.
+	// non-interacting background (Meitner-Auger + ICD) with the system drawn over it.
 	refSIP, refDIP              string
 	refScale                    float64
 	twoSiteWeight, twoSiteShift float64
@@ -1167,7 +1167,7 @@ func runPanel(p panelParams) error {
 	// Panel (a): -panel-sym groups the SIP sticks by irrep instead of by which MO was
 	// ionized, so it replaces the -sip-group path rather than layering onto it. It does
 	// NOT touch panel (b): the DIP's meaningful decomposition is the DECAY CHANNEL
-	// (Auger / ICD / ETMD), not the irrep, and colouring (b) by symmetry would both
+	// (Meitner-Auger / ICD / ETMD), not the irrep, and colouring (b) by symmetry would both
 	// discard that and collide with panel (c)'s mechanism split.
 	var aLines []specLine
 	var aOrder []string
@@ -1202,7 +1202,7 @@ func runPanel(p panelParams) error {
 		dipSpec.Lines = bLines
 	}
 	// Channel→colour map shared by (b), (c) and the key: each decay family gets its
-	// canonical hue (Auger=orange, ICD=blue, ETMD=green) and a family's subchannels are
+	// canonical hue (Meitner-Auger=orange, ICD=blue, ETMD=green) and a family's subchannels are
 	// distinct shades of it, so a channel keeps the same colour across panels even when
 	// (c) draws only a -fin-channels subset.
 	dipColors := dipChannelColors(bOrder)
@@ -1219,7 +1219,7 @@ func runPanel(p panelParams) error {
 	//
 	// With a reference system (-ref-sip/-ref-dip) this panel carries the MECHANISM
 	// decomposition instead of the system's per-channel curves: the non-interacting
-	// background is drawn as two stacked bands, Auger-Meitner under ICD, with the
+	// background is drawn as two stacked bands, Meitner-Auger under ICD, with the
 	// system's own total over them. See panelRefFamilies for why that split is exact.
 	decompose := p.refSIP != "" && p.refDIP != ""
 	cAbsolute := p.absolute
@@ -1246,7 +1246,11 @@ func runPanel(p panelParams) error {
 	// the three panels on one axis.
 	pc.X.Label.Text = "Emitted electron kinetic energy (eV)"
 	pc.Y.Label.Text = "(c) Secondary EES"
+	// Dash patterns for the shared key: the decomposition's own, or the ones given to
+	// coincident per-channel curves below.
+	var cDashes map[string][]vg.Length
 	if !decompose {
+		cDashes = coincidentDashes(res.order, res.sigmas)
 		for _, ch := range res.order {
 			cline, err := plotter.NewLine(asXYs(res.eGrid, res.sigmas[ch]))
 			if err != nil {
@@ -1254,13 +1258,13 @@ func runPanel(p panelParams) error {
 			}
 			cline.Color = dipColors[ch]
 			cline.Width = vg.Points(1.5)
+			cline.Dashes = cDashes[ch]
 			pc.Add(cline)
 		}
 	}
 	// Decomposition entries for the shared key, empty unless panel (c) decomposed.
 	var cOrder []string
 	var cColors map[string]color.Color
-	var cDashes map[string][]vg.Length
 	if decompose {
 		var err error
 		if cOrder, cColors, cDashes, err = addPanelDecomposition(pc, res, p, bOrder); err != nil {
@@ -1277,7 +1281,18 @@ func runPanel(p panelParams) error {
 	}
 	rect := dc.Rectangle
 	height := rect.Max.Y - rect.Min.Y
-	gap := 0.06 * height // vertical gap between the (a)/(b) block and (c)
+	// Panel (c) stops sharing panel (b)'s channels once it decomposes, so its own
+	// curves are appended to the same key rather than given a legend box of their own.
+	keyOrder := bOrder
+	if len(cOrder) > 0 {
+		keyOrder = append(append([]string{}, bOrder...), cOrder...)
+	}
+	// Vertical gap between the (a)/(b) block and (c), which holds the shared key: 6%
+	// of the figure, or as many key rows as the channels need plus one line of
+	// padding, whichever is taller. A fixed gap clipped the key once both decay
+	// directions doubled the channel count.
+	keyRows, keyLine := channelKeyRows(rect.Max.X-rect.Min.X, keyOrder)
+	gap := max(0.06*height, keyLine*vg.Length(len(keyRows)+1))
 	cTop := rect.Min.Y + 0.34*height
 
 	// Top region: panels (a) and (b), aligned and abutting (PadY 0).
@@ -1296,12 +1311,6 @@ func runPanel(p panelParams) error {
 		Min: vg.Point{X: rect.Min.X, Y: cTop},
 		Max: vg.Point{X: rect.Max.X, Y: cTop + gap},
 	}}
-	// Panel (c) stops sharing panel (b)'s channels once it decomposes, so its own
-	// curves are appended to the same key rather than given a legend box of their own.
-	keyOrder := bOrder
-	if len(cOrder) > 0 {
-		keyOrder = append(append([]string{}, bOrder...), cOrder...)
-	}
 	drawChannelKey(keyCanvas, keyOrder, func(ch string) color.Color {
 		if c, ok := cColors[ch]; ok {
 			return c
@@ -1328,7 +1337,7 @@ func runPanel(p panelParams) error {
 // same eps grid panel (c) uses, split into the two final-state families that identify
 // the decay MECHANISM:
 //
-//	one-site (both holes on the SAME monomer) -> Auger-Meitner
+//	one-site (both holes on the SAME monomer) -> Meitner-Auger
 //	two-site (one hole on EACH monomer)       -> ICD
 //
 // A monomer DIP calculation holds one-site states only -- it has no second site to put a
@@ -1365,7 +1374,7 @@ func panelRefFamilies(refSIP, refDIP string, twoSiteWeight, twoSiteShift float64
 	nOne := len(dipSpec.Lines)
 	dipSpec.Lines = append(dipSpec.Lines,
 		twoSiteLines(sipSpec.Lines, twoSiteWeight, twoSiteShift)...)
-	fmt.Fprintf(os.Stderr, "plotspec: panel (c) reference = %d one-site (Auger-Meitner) + "+
+	fmt.Fprintf(os.Stderr, "plotspec: panel (c) reference = %d one-site (Meitner-Auger) + "+
 		"%d two-site (ICD) final states, weight %.3g, shift %.3g eV\n",
 		nOne, len(dipSpec.Lines)-nOne, twoSiteWeight, twoSiteShift)
 
@@ -1391,7 +1400,7 @@ func panelRefFamilies(refSIP, refDIP string, twoSiteWeight, twoSiteShift float64
 }
 
 // addPanelDecomposition draws panel (c)'s mechanism decomposition: the scaled
-// non-interacting reference as two stacked bands -- Auger-Meitner, with ICD stacked on
+// non-interacting reference as two stacked bands -- Meitner-Auger, with ICD stacked on
 // top of it -- and the system's own total plus the residual drawn over them. Stacked
 // rather than overlaid because the two families are additive contributions to one
 // background, so their sum is the quantity the system should be compared against.
@@ -1426,11 +1435,11 @@ func addPanelDecomposition(pc *plot.Plot, res eesResult, p panelParams, bOrder [
 	}
 	// THE ONE-SITE FAMILY IS NOT ALL AUGER. "Both holes on one monomer" covers two
 	// distinct mechanisms relative to the initially ionized monomer A: both holes on A
-	// is Auger, both holes on B is ETMD(2). That is exactly what the factor 2 on the
+	// is Meitner-Auger, both holes on B is ETMD(2):A->B. That is exactly what the factor 2 on the
 	// monomer reference counts, so the one-site curve splits 1:1 between them -- exact,
 	// not an approximation, because the homodimer's A and B are congruent. Verified
 	// against the dimer's own classification (`adcgo -convert -dip -spectrum -mo` with
-	// -group A/B): Auger@A and ETMD(2) come out at 420.149 each, equal to six digits.
+	// -group A/B): Meitner-Auger@A and ETMD(2):A->B come out at 420.149 each, equal to six digits.
 	augerCurve := make([]float64, len(am))
 	etmdCurve := make([]float64, len(am))
 	icdCurve := make([]float64, len(am))
@@ -1444,22 +1453,22 @@ func addPanelDecomposition(pc *plot.Plot, res eesResult, p panelParams, bOrder [
 		diff[i] = sys[i] - refTot[i]
 	}
 
-	// The first two labels deliberately START with "Auger" and "ICD" so channelFamily
-	// maps them onto the canonical decay hues (Auger = orange, ICD = blue) that panels
+	// The labels deliberately START with "Meitner-Auger", "ETMD" and "ICD" so channelFamily
+	// maps them onto the canonical decay hues (Meitner-Auger = orange, ICD = blue) that panels
 	// (b)/(c) already use. The decomposition then reads exactly like a per-channel
 	// panel (c), because it is drawn by the same rules: one plain 1.5pt line per curve,
 	// coloured from dipChannelColors, with the key in the shared gap rather than a
 	// legend box inside the panel.
-	amLabel := "Auger (1-site, on A)"
-	etmdLabel := "ETMD(2) (1-site, on B)"
+	amLabel := "Meitner-Auger@A (1-site, on A)"
+	etmdLabel := "ETMD(2):A->B (1-site, on B)"
 	icdLabel := "ICD (2-site)"
 	const sysLabel, diffLabel = "system", "system - reference"
 	order := []string{amLabel, etmdLabel, icdLabel, sysLabel, diffLabel}
 	// Colour the decomposition from the SAME namespace as panel (b)'s channels, or the
 	// two compete for palette slots: an unrecognised family takes the next free slot, so
 	// colouring these alone handed "system" the same purple panel (b) had already given
-	// its own channel. Auger/ICD keep their canonical hues either way (famBase pins them).
-	// Auger/ICD keep their canonical hues (famBase pins them to the first two palette
+	// its own channel. Meitner-Auger/ICD keep their canonical hues either way (famBase pins them).
+	// Meitner-Auger/ICD keep their canonical hues (famBase pins them to the first two palette
 	// slots) alongside panel (b)'s own channels. The system and the residual are NOT
 	// decay channels, so they are drawn in black rather than taking palette slots:
 	// solid for the measured spectrum, dotted for what the reference cannot account for.
@@ -1476,8 +1485,8 @@ func addPanelDecomposition(pc *plot.Plot, res eesResult, p panelParams, bOrder [
 
 	dotted := []vg.Length{vg.Points(2), vg.Points(2)}
 	dashed := []vg.Length{vg.Points(6), vg.Points(3)}
-	// Auger and ETMD(2) COINCIDE exactly, so ETMD(2) is dashed: drawn solid it would sit
-	// invisibly underneath Auger and panel (c) would look as though it had no ETMD at all.
+	// Meitner-Auger and ETMD(2) COINCIDE exactly, so ETMD(2) is dashed: drawn solid it would sit
+	// invisibly underneath Meitner-Auger and panel (c) would look as though it had no ETMD at all.
 	for _, c := range []struct {
 		name string
 		y    []float64
@@ -1503,7 +1512,7 @@ func addPanelDecomposition(pc *plot.Plot, res eesResult, p panelParams, bOrder [
 		// %.17g for the same reason -mode ees-diff uses it: this file is written to be
 		// re-analysed, and a float64 printed to fewer digits does not round-trip.
 		var b strings.Builder
-		fmt.Fprintf(&b, "# eps_eV\tsystem\tAuger_1site_A\tETMD2_1site_B\tICD_2site\treference_total\tdifference\n")
+		fmt.Fprintf(&b, "# eps_eV\tsystem\tMeitnerAuger_1site_A\tETMD2_1site_B\tICD_2site\treference_total\tdifference\n")
 		for i := range res.eGrid {
 			fmt.Fprintf(&b, "%.17g\t%.17g\t%.17g\t%.17g\t%.17g\t%.17g\t%.17g\n",
 				res.eGrid[i], sys[i], augerCurve[i], etmdCurve[i], icdCurve[i], refTot[i], diff[i])
@@ -1608,18 +1617,62 @@ func drawChannelKey(c draw.Canvas, order []string, colorFor func(string) color.C
 	if len(order) == 0 {
 		return
 	}
+	sty := keyTextStyle()
+	entryW := func(ch string) vg.Length { return keyThumb + keyTGap + sty.Width(ch) }
+	const egap = keyEGap
+	rows, lh := channelKeyRows(c.Max.X-c.Min.X, order)
+
+	// Stack the rows, vertically centred in the key canvas.
+	top := (c.Min.Y+c.Max.Y)/2 + lh*vg.Length(len(rows)-1)/2
+	for r, rw := range rows {
+		var total vg.Length
+		for i, ch := range rw {
+			total += entryW(ch)
+			if i != 0 {
+				total += egap
+			}
+		}
+		y := top - lh*vg.Length(r)
+		x := c.Min.X + (c.Max.X-c.Min.X-total)/2
+		for _, ch := range rw {
+			ls := draw.LineStyle{Color: colorFor(ch), Width: vg.Points(2)}
+			if dashFor != nil {
+				ls.Dashes = dashFor(ch)
+			}
+			c.StrokeLine2(ls, x, y, x+keyThumb, y)
+			x += keyThumb + keyTGap
+			c.FillText(sty, vg.Point{X: x, Y: y}, ch)
+			x += sty.Width(ch) + egap
+		}
+	}
+}
+
+// Shared-key geometry: swatch width, swatch→label spacing, entry→entry spacing.
+const (
+	keyThumb vg.Length = 18
+	keyTGap  vg.Length = 4
+	keyEGap  vg.Length = 16
+)
+
+// keyTextStyle is the label style of the shared channel key.
+func keyTextStyle() text.Style {
 	sty := plot.NewLegend().TextStyle
 	sty.YAlign = text.YCenter
-	const (
-		thumb vg.Length = 18 // colour swatch width
-		tgap  vg.Length = 4  // swatch→label spacing
-		egap  vg.Length = 16 // entry→entry spacing
-	)
-	entryW := func(ch string) vg.Length { return thumb + tgap + sty.Width(ch) }
+	return sty
+}
+
+// channelKeyRows packs the key entries into rows no wider than width, and returns
+// them with the line height, so the caller can size the key's canvas before
+// drawing it (drawChannelKey uses the same packing).
+func channelKeyRows(width vg.Length, order []string) ([][]string, vg.Length) {
+	sty := keyTextStyle()
+	lh := sty.Height("Ag") + vg.Points(2) // line height with a little leading
+	entryW := func(ch string) vg.Length { return keyThumb + keyTGap + sty.Width(ch) }
+	const egap = keyEGap
 
 	// Greedily pack entries into rows no wider than the canvas (leaving an egap
 	// margin each side). A single entry wider than the canvas gets its own row.
-	avail := (c.Max.X - c.Min.X) - 2*egap
+	avail := width - 2*egap
 	var rows [][]string
 	var row []string
 	var rowW vg.Length
@@ -1640,31 +1693,51 @@ func drawChannelKey(c draw.Canvas, order []string, colorFor func(string) color.C
 	if len(row) > 0 {
 		rows = append(rows, row)
 	}
+	return rows, lh
+}
 
-	// Stack the rows, vertically centred in the key canvas.
-	lh := sty.Height("Ag") + vg.Points(2) // line height with a little leading
-	top := (c.Min.Y+c.Max.Y)/2 + lh*vg.Length(len(rows)-1)/2
-	for r, rw := range rows {
-		var total vg.Length
-		for i, ch := range rw {
-			total += entryW(ch)
-			if i != 0 {
-				total += egap
+// coincidentDashes gives a dash pattern to every curve that coincides with one drawn
+// before it, so both stay visible. Several decay channels are equal by construction
+// when the spectrum is classified against both initial sites of a two-site system:
+// ICD:A->B and ICD:B->A share the two-site weight, and Meitner-Auger@A and
+// ETMD(2):B->A are both the A one-site weight. Drawn solid, the later curve hides the
+// earlier one exactly and panel (c) appears to be missing a channel. Curves match when
+// they differ nowhere by more than 1e-9 of the larger curve's peak; the k-th repeat of
+// a curve takes the k-th pattern, cycling if there are more repeats than patterns.
+func coincidentDashes(order []string, curves map[string][]float64) map[string][]vg.Length {
+	patterns := [][]vg.Length{
+		{vg.Points(6), vg.Points(3)},
+		{vg.Points(2), vg.Points(2)},
+		{vg.Points(6), vg.Points(2), vg.Points(2), vg.Points(2)},
+	}
+	same := func(a, b []float64) bool {
+		if len(a) != len(b) {
+			return false
+		}
+		peak := 0.0
+		for i := range a {
+			peak = max(peak, math.Abs(a[i]), math.Abs(b[i]))
+		}
+		for i := range a {
+			if math.Abs(a[i]-b[i]) > 1e-9*peak {
+				return false
 			}
 		}
-		y := top - lh*vg.Length(r)
-		x := c.Min.X + (c.Max.X-c.Min.X-total)/2
-		for _, ch := range rw {
-			ls := draw.LineStyle{Color: colorFor(ch), Width: vg.Points(2)}
-			if dashFor != nil {
-				ls.Dashes = dashFor(ch)
+		return true
+	}
+	dashes := map[string][]vg.Length{}
+	for i, ch := range order {
+		repeats := 0
+		for _, prev := range order[:i] {
+			if same(curves[ch], curves[prev]) {
+				repeats++
 			}
-			c.StrokeLine2(ls, x, y, x+thumb, y)
-			x += thumb + tgap
-			c.FillText(sty, vg.Point{X: x, Y: y}, ch)
-			x += sty.Width(ch) + egap
+		}
+		if repeats > 0 {
+			dashes[ch] = patterns[(repeats-1)%len(patterns)]
 		}
 	}
+	return dashes
 }
 
 // sipGroupFlag is the -sip-group flag. It is bool-like (IsBoolFlag), so a bare
@@ -2537,12 +2610,14 @@ func palette(i int) color.Color {
 	return genColor(i - len(activePalette))
 }
 
-// channelFamily maps a decay-channel label to its family, so every Auger / ICD /
-// ETMD subchannel shares one family hue. An unrecognised label is its own family.
+// channelFamily maps a decay-channel label to its family, so every Meitner-Auger /
+// ICD / ETMD subchannel shares one family hue. An unrecognised label is its own
+// family. Spectra written before the rename label the local channel "Auger@A";
+// they map onto the same family.
 func channelFamily(ch string) string {
 	switch {
-	case strings.HasPrefix(ch, "Auger"):
-		return "Auger"
+	case strings.HasPrefix(ch, "Meitner-Auger"), strings.HasPrefix(ch, "Auger"):
+		return "Meitner-Auger"
 	case strings.HasPrefix(ch, "ICD"):
 		return "ICD"
 	case strings.HasPrefix(ch, "ETMD"):
@@ -2552,17 +2627,18 @@ func channelFamily(ch string) string {
 	}
 }
 
-// familyChannels collapses each line's decay channel onto its FAMILY -- Auger, ICD or
+// familyChannels collapses each line's decay channel onto its FAMILY -- Meitner-Auger, ICD or
 // ETMD -- and returns the relabelled lines with the families in canonical order.
 //
 // `adcgo -convert -dip -spectrum -mo` classifies per ATOM PAIR, so a naphthalene dimer
-// comes out with 38 channels (Auger@C1, ICD:C1->C2 ... ICD:C1->H16, ETMD(2), ETMD(3)).
+// comes out with dozens of channels (Meitner-Auger@C1, ICD:C1->C2 ... ICD:C1->H16,
+// ETMD(2):C1->C2 ... ETMD(3)@C1).
 // That is the right granularity for the data and the wrong one for a figure: the shared
 // key alone grows to 38 entries and buries the panels. Collapsing to the family keeps the
 // decay mechanism, which is what the panel is read for, and keeps the key at three rows
-// in the canonical hues (Auger orange, ICD blue, ETMD green).
+// in the canonical hues (Meitner-Auger orange, ICD blue, ETMD green).
 func familyChannels(lines []specLine) ([]specLine, []string) {
-	rank := map[string]int{"Auger": 0, "ICD": 1, "ETMD": 2}
+	rank := map[string]int{"Meitner-Auger": 0, "ICD": 1, "ETMD": 2}
 	seen := map[string]bool{}
 	var fams []string
 	out := make([]specLine, len(lines))
@@ -2647,21 +2723,21 @@ func parseIrrepLabels(spec string) []string {
 }
 
 // dipChannelColors assigns each DIP decay channel a colour: the family hue
-// (Auger=orange, ICD=blue, ETMD=green — the first three palette slots) with a
+// (Meitner-Auger=orange, ICD=blue, ETMD=green — the first three palette slots) with a
 // family's subchannels rendered as distinct shades of that hue, so e.g. ICD to
 // two neighbours are two blues. A single-member family (the one-neighbour case)
-// gets the exact family colour, keeping the 2-body Auger/ICD/ETMD scheme intact.
+// gets the exact family colour, keeping the 2-body Meitner-Auger/ICD/ETMD scheme intact.
 // Unrecognised families take further palette slots past green.
 func dipChannelColors(order []string) map[string]color.Color {
 	return channelColorsBy(order, channelFamily)
 }
 
-// familyBases assigns each family in order its base hue: Auger/ICD/ETMD are pinned to
+// familyBases assigns each family in order its base hue: Meitner-Auger/ICD/ETMD are pinned to
 // the first three palette slots so a decay channel keeps its canonical colour wherever
 // it appears, and any other family takes the next free slot in order of first
 // appearance. Returns the per-family colour and the family order.
 func familyBases(order []string, family func(string) string) (map[string]color.Color, []string) {
-	famBase := map[string]int{"Auger": 0, "ICD": 1, "ETMD": 2}
+	famBase := map[string]int{"Meitner-Auger": 0, "ICD": 1, "ETMD": 2}
 	next := len(famBase)
 	out := map[string]color.Color{}
 	var famOrder []string

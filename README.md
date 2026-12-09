@@ -72,7 +72,7 @@ pip install pyscf numpy
 | Double ionization | DIP-ADC(2) | `-dip` |
 | Single ionization | non-Dyson IP-ADC(2) / IP-ADC(3) | `-sip -order 2\|3` |
 | Core single ionization | CVS Dyson IP-ADC(4) | `-sip -order 4 -core` |
-| Auger / ICD / ETMD spectrum | decay-channel classification | `-spectrum` |
+| Meitner-Auger / ICD / ETMD spectrum | decay-channel classification | `-spectrum` |
 | Decay widths and lifetimes | Fano-ADC(2)x / ADC(2,2) with Stieltjes imaging | `-fano` |
 | Transition dipoles | RASSI-like ion→ion emission, Dyson photoionization, core→valence X-ray emission | `-tdm` |
 
@@ -113,18 +113,20 @@ go run ./cmd/adcgo -fcidump testdata/h2o.fcidump -sip -order 4 -core 0 -sym 0
 The bare core diagonal is Koopmans-level; use the solver as-is for relative core-state
 structure, not absolute core binding energies.
 
-### Decay-channel spectrum — Auger / ICD / ETMD
+### Decay-channel spectrum — Meitner-Auger / ICD / ETMD
 
 Solve and classify in one pass, emitting a stick-spectrum JSON (rendered by
 [`cmd/plotspec`](#plotting)). DIP needs `-mo` (channels are built from atom-resolved populations).
 `-init-atom` picks the core-ionized site; `-group NAME=col,~col` defines composite or
-passive sites (a bare `-group` opens an interactive prompt).
+passive sites (a bare `-group` opens an interactive prompt). Channels relative to the initial
+site A: `Meitner-Auger@A`, `ICD:A->B`, `ETMD(2):A->B`, `ETMD(3)@A`. `-init-atom A,B` (or `all`)
+gives both directions, each initial site at a 1/N share so the total intensity is unchanged.
 
 ```sh
 go run ./cmd/adcgo -fcidump testdata/h2o_dzp.fcidump -dip -mo testdata/h2o_dzp.mo.json \
     -solver dense -sym all -spectrum -init-atom O
 
-# treat both H as a passive "water" site: only Auger@wat survives
+# treat both H as a passive "water" site: only Meitner-Auger@wat survives
 go run ./cmd/adcgo -fcidump testdata/h2o_dzp.fcidump -dip -mo testdata/h2o_dzp.mo.json \
     -solver dense -sym all -spectrum -group "wat=O,~H1,~H2" -init-atom wat
 ```
@@ -334,7 +336,7 @@ window*, so `-xrange` zooms rescale them. The mode is picked with `-mode`:
 | `stack` | several spectrum JSONs (`-stack` / `-stack-manifest`) | **energy-offset waterfall** — one envelope per conformer, baselined at its relative energy |
 
 ```sh
-# Decay-channel spectrum (Auger/ICD/ETMD)
+# Decay-channel spectrum (Meitner-Auger/ICD/ETMD)
 go run ./cmd/plotspec -in spec.json -out spectrum.png -fwhm 1.2
 
 # Transition-dipole spectrum from a -tdm run
@@ -395,7 +397,7 @@ topics` lists them all; `adcgo -h all` is the unabridged flag dump.
 | `-spectrum` | off | emit a stick spectrum: decay channels (DIP + `-mo`) or per orbital (SIP); DIP without `-mo` falls back to `-bare` |
 | `-bare` | off | emit a bare per-state stick spectrum (energy + pole strength, one `states` channel); implies `-spectrum` |
 | `-convert FILE` | — | convert an existing `-dip`/`-sip` solver document JSON into its bare spectrum (no re-solve); needs `-dip` or `-sip` |
-| `-init-atom A` | O | initial core-ionized site (spectrum) |
+| `-init-atom A[,B...]\|all` | O | initial core-ionized site(s) (spectrum); several give both directions at 1/N each |
 | `-group SPEC` | — | decay-site grouping `NAME=col,~col` (repeatable; bare = interactive) |
 | `-min-weight` / `-min-fraction` / `-include-zero` | 0 / 0 / off | channel thresholds (spectrum) |
 | `-st-ratio R` | 3.0 | singlet:triplet ratio recorded in spectrum meta |

@@ -1,7 +1,7 @@
 // EES.go computes the electron-emission (EES) kinetic-energy spectrum from a
 // single-ionization (SIP) and a double-ionization (DIP) stick spectrum, using
 // the equilibrium-geometry envelope-convolution approximation. It covers the
-// secondary electron emitted by ICD/ETMD/Auger-like decay, not ICD alone.
+// secondary electron emitted by ICD/ETMD/Meitner-Auger-like decay, not ICD alone.
 //
 // An intermediate singly-ionized state at single-ionization energy E_in decays
 // to a final dicationic state at double-ionization energy E_fin, emitting an

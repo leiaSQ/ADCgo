@@ -28,10 +28,10 @@ import (
 // The character w_beta comes from where the holes sit, which is exactly what
 // spectrum.Classify already routes, and that routing is the one ADCanalysis validated:
 //
-//	both holes on the initial site A      -> Auger@A
+//	both holes on the initial site A      -> Meitner-Auger@A
 //	one hole on A, one on B               -> ICD:A->B
-//	both holes on one site B != A          -> ETMD(2)
-//	holes on two sites B, C != A           -> ETMD(3)
+//	both holes on one site B != A          -> ETMD(2):A->B
+//	holes on two sites B, C != A           -> ETMD(3)@A
 //
 // The second-order class (3h2p for single ionization) is a separate channel, DoubleName:
 // its final states carry two free electrons, which the two-hole routing above has no

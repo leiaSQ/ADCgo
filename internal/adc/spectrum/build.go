@@ -12,6 +12,9 @@ import (
 // remaining fields populate Meta. SingletTripletRatio is recorded for the
 // plotting layer only — intensities are never pre-weighted by it here.
 type DIPOptions struct {
+	// InitialAtom names the initial ionization site(s): one site, a comma list
+	// ("A,B"), or AllInitialSites. Several sites each get a 1/N share of every
+	// state (see ClassifyAll).
 	InitialAtom         string
 	InitialOrbital      string
 	Classify            Options
@@ -23,36 +26,34 @@ type DIPOptions struct {
 }
 
 // BuildDIP classifies every state in every solved sector against the initial
-// site and flattens the result into a Spectrum. Each state's population is first
+// site(s) and flattens the result into a Spectrum. Each state's population is first
 // discounted for passive columns and folded into the user-defined sites
 // (Regroup) before classification. States with no atom-resolved population
 // (Pop == nil, i.e. the sector was solved without an MO sidecar) are skipped and
 // their count returned so callers can warn.
 //
 // sites is the decay-unit grouping of the population columns (each column its own
-// site by default); it fixes the canonical channel ordering and is validated to
-// contain opts.InitialAtom.
+// site by default); it fixes the canonical channel ordering and must contain
+// every site opts.InitialAtom names.
 func BuildDIP(secs []analyze.Sector, sites []Site, opts DIPOptions) (spec *Spectrum, skipped int, err error) {
-	if err := ValidateInitialAtom(opts.InitialAtom, sites); err != nil {
+	initials, err := ResolveInitialSites(opts.InitialAtom, sites)
+	if err != nil {
 		return nil, 0, err
 	}
 
 	spec = &Spectrum{
 		Meta: Meta{
-			Kind:       "dip",
-			Molecule:   opts.Molecule,
-			Basis:      opts.Basis,
-			PointGroup: opts.PointGroup,
-			InitialIonization: Ionization{
-				Atom:    opts.InitialAtom,
-				Orbital: opts.InitialOrbital,
-			},
+			Kind:                "dip",
+			Molecule:            opts.Molecule,
+			Basis:               opts.Basis,
+			PointGroup:          opts.PointGroup,
+			InitialIonization:   newIonization(initials, opts.InitialOrbital),
 			Irreps:              dipIrrepLabels(secs),
 			EnergyUnit:          "eV",
 			SingletTripletRatio: opts.SingletTripletRatio,
 			SourceFiles:         opts.SourceFiles,
 		},
-		Channels: canonicalChannels(opts.InitialAtom, sites),
+		Channels: CanonicalChannels(initials, sites),
 	}
 
 	passive := PassiveSet(sites)
@@ -66,7 +67,7 @@ func BuildDIP(secs []analyze.Sector, sites []Site, opts DIPOptions) (spec *Spect
 			ref := fmt.Sprintf("irrep%d/s%d/#%d", sec.Irrep, sec.Spin, s.Index)
 			row := Row{OneSite: s.Pop.OneSite, TwoSite: s.Pop.TwoSite, EnergyEV: s.EnergyEV}
 			row = Regroup(Discount(row, passive), sites)
-			for _, ch := range Classify(opts.InitialAtom, sites, row, opts.Classify) {
+			for _, ch := range ClassifyAll(initials, sites, row, opts.Classify) {
 				spec.Lines = append(spec.Lines, Line{
 					Energy:    s.EnergyEV,
 					Intensity: ch.Weight,
@@ -252,30 +253,6 @@ func buildBare(states []bareState, kind string, irreps []string, opts BareOption
 		})
 	}
 	return spec
-}
-
-// canonicalChannels lists every channel the classifier can produce for these
-// sites, in the same stable order Classify emits them: Auger@A, one ICD:A->B per
-// other site (in site order), then ETMD(2) and ETMD(3). ETMD channels are only
-// listed when the grouping can support them (ETMD(2) needs >=1 site other than
-// A, ETMD(3) needs >=2), matching Classify's gating.
-func canonicalChannels(initialAtom string, sites []Site) []string {
-	out := []string{"Auger@" + initialAtom}
-	others := 0
-	for _, s := range sites {
-		if s.Name == initialAtom {
-			continue
-		}
-		others++
-		out = append(out, "ICD:"+initialAtom+"->"+s.Name)
-	}
-	if others >= 1 {
-		out = append(out, "ETMD(2)")
-	}
-	if others >= 2 {
-		out = append(out, "ETMD(3)")
-	}
-	return out
 }
 
 // orbLabel names an orbital channel, e.g. "MO 3 (sym 1)".

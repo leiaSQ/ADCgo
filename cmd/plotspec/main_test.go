@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"gonum.org/v1/plot/vg"
 )
 
 // TestReadTDM checks that a -tdm document is flattened into the (energy,
@@ -82,7 +84,7 @@ func TestReadTDM(t *testing.T) {
 	}
 }
 
-// TestEESDiffSubtractsExactly pins the arithmetic of -mode ees-diff, which is the Auger-Meitner
+// TestEESDiffSubtractsExactly pins the arithmetic of -mode ees-diff, which is the Meitner-Auger
 // difference spectrum sigma_sys - scale*sigma_ref (dimer minus 2x counterpoise monomer).
 //
 // Using one spectrum as BOTH system and reference turns the physics into an identity the test can
@@ -337,5 +339,51 @@ func TestEESDiffTwoSiteChangesReference(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "-twosite-weight") {
 		t.Errorf("want a -twosite-weight error, got %v", err)
+	}
+}
+
+// Both-direction spectra carry channels that are equal by construction (ICD:A->B and
+// ICD:B->A); the later copy must be dashed or it hides the earlier one completely.
+func TestCoincidentDashes(t *testing.T) {
+	icd := []float64{0, 1, 2, 1}
+	curves := map[string][]float64{
+		"ICD:A->B":        icd,
+		"ICD:B->A":        {0, 1, 2 * (1 + 1e-12), 1},
+		"Meitner-Auger@A": {0, 3, 1, 0},
+		"ETMD(2):B->A":    {0, 3, 1, 0},
+		"ETMD(2):A->B":    {0, 3, 1.1, 0},
+	}
+	order := []string{"Meitner-Auger@A", "ICD:A->B", "ICD:B->A", "ETMD(2):A->B", "ETMD(2):B->A"}
+	d := coincidentDashes(order, curves)
+	for _, ch := range []string{"Meitner-Auger@A", "ICD:A->B", "ETMD(2):A->B"} {
+		if d[ch] != nil {
+			t.Errorf("%s is the first of its curve and must stay solid, got %v", ch, d[ch])
+		}
+	}
+	for _, ch := range []string{"ICD:B->A", "ETMD(2):B->A"} {
+		if d[ch] == nil {
+			t.Errorf("%s coincides with an earlier curve and must be dashed", ch)
+		}
+	}
+}
+
+// The key gap is sized from channelKeyRows, so every entry must land in some row and
+// a narrow figure must wrap rather than overflow.
+func TestChannelKeyRowsWrap(t *testing.T) {
+	order := []string{"Meitner-Auger@A", "Meitner-Auger@B", "ICD:A->B", "ICD:B->A",
+		"ETMD(2):A->B", "ETMD(2):B->A"}
+	rows, lh := channelKeyRows(4*vg.Inch, order)
+	if lh <= 0 {
+		t.Fatalf("line height %v", lh)
+	}
+	n := 0
+	for _, r := range rows {
+		n += len(r)
+	}
+	if n != len(order) {
+		t.Errorf("rows hold %d entries, want %d", n, len(order))
+	}
+	if len(rows) < 2 {
+		t.Errorf("6 entries in 4 in should wrap, got %d row(s)", len(rows))
 	}
 }

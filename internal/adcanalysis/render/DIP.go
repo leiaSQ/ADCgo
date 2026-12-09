@@ -12,16 +12,29 @@ import (
 	"fmt"
 	"sort"
 	"strconv"
+	"strings"
 
 	"github.com/leiaSQ/ADCgo/internal/adcanalysis/classify"
 	"github.com/leiaSQ/ADCgo/internal/adcanalysis/model"
 )
 
-// Ionization records the initial core-ionized site (and optionally the specific
-// orbital, e.g. "1s") that channels are defined relative to.
+// Ionization records the initial core-ionized site(s) (and optionally the
+// specific orbital, e.g. "1s") that channels are defined relative to. Atom is the
+// site, or the comma-joined list when there are several; Atoms lists them
+// individually and is set only then, so a single-site document is unchanged.
 type Ionization struct {
-	Atom    string `json:"atom"`
-	Orbital string `json:"orbital,omitempty"`
+	Atom    string   `json:"atom"`
+	Atoms   []string `json:"atoms,omitempty"`
+	Orbital string   `json:"orbital,omitempty"`
+}
+
+// newIonization records the resolved initial sites in the Meta header.
+func newIonization(initials []string, orbital string) Ionization {
+	ion := Ionization{Atom: strings.Join(initials, ","), Orbital: orbital}
+	if len(initials) > 1 {
+		ion.Atoms = initials
+	}
+	return ion
 }
 
 // Meta is the run-level header of the spectrum (schema §6). Fields that were
@@ -60,6 +73,9 @@ type Spectrum struct {
 // remaining fields populate Meta. SingletTripletRatio is recorded for the
 // plotting layer only — intensities are never pre-weighted by it here.
 type DIPOptions struct {
+	// InitialAtom names the initial ionization site(s): one site, a comma list
+	// ("A,B"), or classify.AllInitialSites. Several sites each get a 1/N share of
+	// every state (see classify.ClassifyAll).
 	InitialAtom         string
 	InitialOrbital      string
 	Classify            classify.Options
@@ -70,36 +86,34 @@ type DIPOptions struct {
 	SourceFiles         []string
 }
 
-// BuildDIP classifies every state in every parsed file against the initial site
-// and flattens the result into a Spectrum. Each state's popana row is first
+// BuildDIP classifies every state in every parsed file against the initial
+// site(s) and flattens the result into a Spectrum. Each state's popana row is first
 // folded into the user-defined sites (classify.Regroup) before classification.
 // States with no joined population row are skipped (they carry no two-hole
 // weight to route) and their count is returned so callers can warn.
 //
 // sites is the decay-unit grouping of the popana columns (each column its own
-// site by default); it fixes the canonical channel ordering and is validated to
-// contain opts.InitialAtom.
+// site by default); it fixes the canonical channel ordering and must contain
+// every site opts.InitialAtom names.
 func BuildDIP(files []*model.OutFile, sites []model.Site, opts DIPOptions) (spec *Spectrum, skipped int, err error) {
-	if err := classify.ValidateInitialAtom(opts.InitialAtom, sites); err != nil {
+	initials, err := classify.ResolveInitialSites(opts.InitialAtom, sites)
+	if err != nil {
 		return nil, 0, err
 	}
 
 	spec = &Spectrum{
 		Meta: Meta{
-			Kind:       "dip",
-			Molecule:   opts.Molecule,
-			Basis:      opts.Basis,
-			PointGroup: opts.PointGroup,
-			InitialIonization: Ionization{
-				Atom:    opts.InitialAtom,
-				Orbital: opts.InitialOrbital,
-			},
+			Kind:                "dip",
+			Molecule:            opts.Molecule,
+			Basis:               opts.Basis,
+			PointGroup:          opts.PointGroup,
+			InitialIonization:   newIonization(initials, opts.InitialOrbital),
 			Irreps:              irrepLabels(files),
 			EnergyUnit:          "eV",
 			SingletTripletRatio: opts.SingletTripletRatio,
 			SourceFiles:         opts.SourceFiles,
 		},
-		Channels: canonicalChannels(opts.InitialAtom, sites),
+		Channels: classify.CanonicalChannels(initials, sites),
 	}
 
 	passive := classify.PassiveSet(sites)
@@ -112,7 +126,7 @@ func BuildDIP(files []*model.OutFile, sites []model.Site, opts DIPOptions) (spec
 			}
 			ref := fmt.Sprintf("irrep%d/s%d/#%d", s.Irrep, s.Spin, s.Index)
 			row := classify.Regroup(classify.Discount(*s.Pop, passive), sites)
-			for _, ch := range classify.Classify(opts.InitialAtom, sites, row, opts.Classify) {
+			for _, ch := range classify.ClassifyAll(initials, sites, row, opts.Classify) {
 				spec.Lines = append(spec.Lines, Line{
 					Energy:    s.EnergyEV,
 					Intensity: ch.Weight,
@@ -126,36 +140,6 @@ func BuildDIP(files []*model.OutFile, sites []model.Site, opts DIPOptions) (spec
 		}
 	}
 	return spec, skipped, nil
-}
-
-// canonicalChannels lists every channel the classifier can produce for these
-// sites, in the same stable order Classify emits them: Auger@A, one ICD:A->B
-// per other site (in site order), then ETMD(2) and ETMD(3). This is the full
-// menu the plotting layer can choose to overlay/stack, independent of which
-// channels a given state actually populates.
-//
-// ETMD channels are only listed when the grouping can support them: ETMD(2)
-// lands both holes on a single neighbour site (needs >=1 site other than A) and
-// ETMD(3) on two distinct neighbour sites (needs >=2). With a single site there
-// is nowhere but A for the holes to go, so only Auger@A is possible — see
-// classify.Classify, which gates the same way.
-func canonicalChannels(initialAtom string, sites []model.Site) []string {
-	out := []string{"Auger@" + initialAtom}
-	others := 0
-	for _, s := range sites {
-		if s.Name == initialAtom {
-			continue
-		}
-		others++
-		out = append(out, "ICD:"+initialAtom+"->"+s.Name)
-	}
-	if others >= 1 {
-		out = append(out, "ETMD(2)")
-	}
-	if others >= 2 {
-		out = append(out, "ETMD(3)")
-	}
-	return out
 }
 
 // irrepLabels returns the sorted distinct irrep numbers present, as strings.

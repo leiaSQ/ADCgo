@@ -123,7 +123,7 @@ func main() {
 
 	doSpectrum := flag.Bool("spectrum", false, "emit a stick spectrum instead of the solver document (needs -dip or -sip). DIP with -mo gives decay channels; without -mo it falls back to the bare per-state spectrum. SIP decomposes per orbital")
 	doBare := flag.Bool("bare", false, "emit a bare per-state stick spectrum (energy + pole strength, one \"states\" channel) instead of decay-channel/per-orbital classification; implies -spectrum")
-	initAtom := flag.String("init-atom", "O", "initial core-ionized site for DIP decay channels (overridden by the interactive prompt)")
+	initAtom := flag.String("init-atom", "O", "initial core-ionized site for DIP decay channels: a site name, a comma list (\"A,B\"), or \"all\"; several sites give every decay direction (ICD:A->B and ICD:B->A, ETMD(2):A->B and ETMD(2):B->A), each at a 1/N share of the state's intensity. -fano takes one site. Overridden by the interactive prompt")
 	initOrbital := flag.String("init-orbital", "", "optional initial-orbital label recorded in the spectrum meta")
 	stRatio := flag.Float64("st-ratio", 3.0, "singlet:triplet ratio recorded in the spectrum meta for the plotting layer")
 	molecule := flag.String("molecule", "", "molecule label recorded in the spectrum meta (used in the plot title)")
