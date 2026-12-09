@@ -5,6 +5,8 @@ import (
 	"testing"
 
 	"github.com/leiaSQ/ADCgo/internal/adc/analyze"
+	"github.com/leiaSQ/ADCgo/internal/adc/mo"
+	"github.com/leiaSQ/goHPC/backend"
 )
 
 func groups() []Site {
@@ -212,35 +214,155 @@ func TestBuildBareSIP(t *testing.T) {
 	}
 }
 
-// Several initial sites: each gets a 1/N share, so the intensity still sums to
-// the row total, and the meta header lists every site.
-func TestBuildDIPAllInitialSites(t *testing.T) {
-	spec, _, err := BuildDIP([]analyze.Sector{oneSector()}, groups(), DIPOptions{
-		InitialAtom: "all",
-		Classify:    Options{IncludeZero: true},
-	})
+// dimerSites is a two-fragment system, each fragment one site.
+var dimerSites = []Site{{Name: "A"}, {Name: "B"}}
+
+// FinalHoles splits a state by where its holes sit, with no initial site: the
+// weights are the row's own and carry their sites.
+func TestFinalHolesSplitsByHoleSites(t *testing.T) {
+	row := Row{
+		OneSite: map[string]float64{"A": 0.30, "B": 0.20},
+		TwoSite: map[string]float64{"B/A": 0.50},
+	}
+	chs := FinalHoles(dimerSites, row, DefaultOptions())
+	want := []struct {
+		name  string
+		w     float64
+		sites [2]string
+	}{
+		{"A^-2", 0.30, [2]string{"A", "A"}},
+		{"B^-2", 0.20, [2]string{"B", "B"}},
+		{"A^-1 B^-1", 0.50, [2]string{"A", "B"}}, // key order normalized to site order
+	}
+	if len(chs) != len(want) {
+		t.Fatalf("got %+v", chs)
+	}
+	for i, w := range want {
+		c := chs[i]
+		if c.Name != w.name || math.Abs(c.Weight-w.w) > 1e-12 ||
+			len(c.Sites) != 2 || c.Sites[0] != w.sites[0] || c.Sites[1] != w.sites[1] {
+			t.Errorf("channel[%d] = %+v, want %+v", i, c, w)
+		}
+	}
+	got := CanonicalHoles(dimerSites)
+	if len(got) != 3 || got[0] != "A^-2" || got[2] != "A^-1 B^-1" {
+		t.Errorf("CanonicalHoles = %v", got)
+	}
+}
+
+// dimerMO is a minimal two-atom sidecar: one AO per atom, orthonormal AOs, and
+// the bonding / antibonding MOs (a ± b)/√2.
+func dimerMO() *mo.Data {
+	r := 1 / math.Sqrt2
+	c := backend.NewMat(2, 2)
+	c.Set(0, 0, r)
+	c.Set(1, 0, r)
+	c.Set(0, 1, r)
+	c.Set(1, 1, -r)
+	s := backend.NewMat(2, 2)
+	s.Set(0, 0, 1)
+	s.Set(1, 1, 1)
+	return &mo.Data{NAO: 2, NMO: 2, C: c, S: s, AOAtom: []int{0, 1}, AtomNames: []string{"A", "B"}}
+}
+
+func sipSector(main []analyze.OrbWeight, ps float64) []analyze.SIPSector {
+	return []analyze.SIPSector{{Irrep: 1, Spin: 2, States: []analyze.SIPState{{
+		Index: 1, EnergyEV: 20, PSPercent: ps, Main: main,
+	}}}}
+}
+
+// The hole's site share includes the cross terms between orbitals: an equal mix
+// of the bonding and antibonding MO is a hole on A alone, which a per-orbital
+// split (each MO half on A, half on B) would report as 50:50.
+func TestBuildSIPHolesLocalizesMixedHole(t *testing.T) {
+	r := 1 / math.Sqrt2
+	spec, cov, err := BuildSIPHoles(sipSector([]analyze.OrbWeight{{Orbital: 1, Coeff: r}, {Orbital: 2, Coeff: r}}, 80),
+		dimerMO(), dimerSites, SIPOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	var sum float64
-	seen := map[string]bool{}
+	if len(spec.Lines) != 2 {
+		t.Fatalf("got %d lines, want 2 (nothing unresolved): %+v", len(spec.Lines), spec.Lines)
+	}
+	a, b := spec.Lines[0], spec.Lines[1]
+	if a.Channel != "A^-1" || len(a.Sites) != 1 || a.Sites[0] != "A" || math.Abs(a.Intensity-0.80) > 1e-12 {
+		t.Errorf("A line = %+v, want the whole 0.80 on A", a)
+	}
+	if b.Channel != "B^-1" || math.Abs(b.Intensity) > 1e-12 {
+		t.Errorf("B line = %+v, want 0", b)
+	}
+	// Σ c² = 1 listed against ps/100 = 0.8 (rounding in a real document): clamped to ps.
+	if cov.States != 1 || math.Abs(cov.Located-0.8) > 1e-12 || math.Abs(cov.Total-0.8) > 1e-12 {
+		t.Errorf("coverage = %+v", cov)
+	}
+}
+
+// Only the listed part of the hole is located: a hole in one delocalized MO puts
+// its listed 0.81 evenly on the two sites, and the 0.09 of the pole strength the
+// document does not list is unresolved rather than spread like the listed part.
+func TestBuildSIPHolesLeavesUnlistedUnresolved(t *testing.T) {
+	spec, cov, err := BuildSIPHoles(sipSector([]analyze.OrbWeight{{Orbital: 1, Coeff: 0.9}}, 90),
+		dimerMO(), dimerSites, SIPOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]float64{"A^-1": 0.405, "B^-1": 0.405, UnresolvedChannel: 0.09}
+	if len(spec.Lines) != len(want) {
+		t.Fatalf("got %+v", spec.Lines)
+	}
 	for _, l := range spec.Lines {
-		sum += l.Intensity
-		seen[l.Channel] = true
-	}
-	if d := math.Abs(sum - 0.8337); d > 1e-9 {
-		t.Errorf("intensity sum = %.6f, want 0.8337 (|Δ|=%.2e)", sum, d)
-	}
-	for _, ch := range []string{"ICD:O->H1", "ICD:H1->O", "ETMD(2):O->H1", "ETMD(2):H1->O"} {
-		if !seen[ch] {
-			t.Errorf("channel %q missing", ch)
+		if math.Abs(l.Intensity-want[l.Channel]) > 1e-12 {
+			t.Errorf("%s = %.6f, want %.6f", l.Channel, l.Intensity, want[l.Channel])
+		}
+		if (l.Channel == UnresolvedChannel) != (len(l.Sites) == 0) {
+			t.Errorf("%s carries sites %v", l.Channel, l.Sites)
 		}
 	}
-	ion := spec.Meta.InitialIonization
-	if ion.Atom != "O,H1,H2" || len(ion.Atoms) != 3 {
-		t.Errorf("initial_ionization = %+v, want O,H1,H2", ion)
+	if math.Abs(cov.Located-0.81) > 1e-12 || math.Abs(cov.Total-0.90) > 1e-12 {
+		t.Errorf("coverage = %+v", cov)
 	}
-	if len(spec.Channels) != 3+6+6+3 {
-		t.Errorf("got %d canonical channels, want 18: %v", len(spec.Channels), spec.Channels)
+	// A state listing no overlap is unresolved as a whole.
+	spec, cov, err = BuildSIPHoles(sipSector(nil, 40), dimerMO(), dimerSites, SIPOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(spec.Lines) != 1 || spec.Lines[0].Channel != UnresolvedChannel || math.Abs(spec.Lines[0].Intensity-0.4) > 1e-12 || cov.NoListed != 1 {
+		t.Errorf("no-overlap state gave %+v (coverage %+v)", spec.Lines, cov)
+	}
+}
+
+func TestBuildSIPHolesRejectsBadInput(t *testing.T) {
+	if _, _, err := BuildSIPHoles(sipSector([]analyze.OrbWeight{{Orbital: 3, Coeff: 1}}, 90),
+		dimerMO(), dimerSites, SIPOptions{}); err == nil {
+		t.Error("an MO outside the sidecar must be rejected")
+	}
+	if _, _, err := BuildSIPHoles(sipSector([]analyze.OrbWeight{{Orbital: 1, Coeff: 1}}, 90),
+		dimerMO(), []Site{{Name: "A"}}, SIPOptions{}); err == nil {
+		t.Error("a sidecar atom in no site must be rejected")
+	}
+	if _, _, err := BuildSIPHoles(sipSector(nil, 90), nil, dimerSites, SIPOptions{}); err == nil {
+		t.Error("a missing sidecar must be rejected")
+	}
+}
+
+// BuildDIPHoles assumes no initial site: meta records none and every line
+// carries its two hole sites.
+func TestBuildDIPHolesCarriesSites(t *testing.T) {
+	spec, _, err := BuildDIPHoles([]analyze.Sector{oneSector()}, groups(), DIPOptions{Classify: DefaultOptions()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if spec.Meta.InitialIonization.Atom != "" {
+		t.Errorf("initial site = %q, want none", spec.Meta.InitialIonization.Atom)
+	}
+	var sum float64
+	for _, l := range spec.Lines {
+		sum += l.Intensity
+		if len(l.Sites) != 2 {
+			t.Errorf("line %s carries sites %v", l.Channel, l.Sites)
+		}
+	}
+	if math.Abs(sum-0.8337) > 1e-9 {
+		t.Errorf("intensity sum = %.6f, want 0.8337", sum)
 	}
 }

@@ -21,12 +21,6 @@
 // first folded into user-defined Sites (see Regroup); the ETMD(2)/ETMD(3) split
 // is meaningful only once those sites are defined, since whether two holes sit
 // on "one unit" or "two units" depends on the grouping.
-//
-// The DIP populations alone cannot say which site held the initial vacancy: the
-// two-site A/B weight is ICD:A->B if the vacancy was on A and ICD:B->A if it was
-// on B. ClassifyAll therefore resolves the row against several initial sites and
-// gives each an equal 1/N share, so both directions appear and the state's total
-// intensity is unchanged.
 package classify
 
 import (
@@ -216,99 +210,26 @@ func ValidateInitialAtom(initialAtom string, sites []model.Site) error {
 		initialAtom, strings.Join(names, ", "))
 }
 
-// AllInitialSites is the -init-atom value that selects every site as an initial
-// ionization site.
-const AllInitialSites = "all"
-
-// ResolveInitialSites turns an -init-atom value into the list of initial
-// ionization sites: a comma-separated list of site names ("A,B"), or
-// AllInitialSites for every site in `sites` order. Names are trimmed, duplicates
-// dropped, and each is validated against sites.
-func ResolveInitialSites(spec string, sites []model.Site) ([]string, error) {
-	if strings.EqualFold(strings.TrimSpace(spec), AllInitialSites) {
-		if len(sites) == 0 {
-			return nil, fmt.Errorf("-init-atom %s: no sites defined", AllInitialSites)
-		}
-		out := make([]string, len(sites))
-		for i, s := range sites {
-			out[i] = s.Name
-		}
-		return out, nil
-	}
-	var out []string
-	seen := make(map[string]bool)
-	for name := range strings.SplitSeq(spec, ",") {
-		name = strings.TrimSpace(name)
-		if name == "" || seen[name] {
-			continue
-		}
-		if err := ValidateInitialAtom(name, sites); err != nil {
-			return nil, err
-		}
-		seen[name] = true
-		out = append(out, name)
-	}
-	if len(out) == 0 {
-		return nil, fmt.Errorf("no initial ionization site given (want a site name, a comma list, or %q)", AllInitialSites)
-	}
-	return out, nil
-}
-
-// ClassifyAll resolves one state's row against every initial site in initials
-// and returns the union of their channels, each weight scaled by 1/len(initials).
-// The population data cannot tell which site held the initial vacancy, so each
-// candidate gets an equal share: both directions of ICD and ETMD(2) appear, and
-// the summed intensity equals that of a single-site classification. With one
-// initial site it is exactly Classify. The opts thresholds act on each site's
-// unscaled weights, as they do in Classify.
-func ClassifyAll(initials []string, sites []model.Site, row model.PopRow, opts Options) []model.Channel {
-	if len(initials) == 1 {
-		return Classify(initials[0], sites, row, opts)
-	}
-	share := 1 / float64(len(initials))
-	var out []model.Channel
-	for _, a := range initials {
-		for _, c := range Classify(a, sites, row, opts) {
-			c.Weight *= share
-			out = append(out, c)
+// CanonicalChannels lists every channel Classify can produce for the initial
+// site and these sites, in the order Classify emits them: Meitner-Auger@A, then
+// ICD:A->B for each other site, then ETMD(2):A->B for each other site, then
+// ETMD(3)@A when there are at least two other sites.
+func CanonicalChannels(initial string, sites []model.Site) []string {
+	var others []string
+	for _, s := range sites {
+		if s.Name != initial {
+			others = append(others, s.Name)
 		}
 	}
-	return out
-}
-
-// CanonicalChannels lists every channel ClassifyAll can produce for these
-// initial sites, grouped by family so a plot key reads Meitner-Auger, ICD,
-// ETMD(2), ETMD(3): within a family the initial sites keep their given order and
-// the partners their `sites` order. ETMD(2):A->B needs a site B other than A,
-// ETMD(3)@A needs two, matching Classify's gating.
-func CanonicalChannels(initials []string, sites []model.Site) []string {
-	others := func(a string) []string {
-		var bs []string
-		for _, s := range sites {
-			if s.Name != a {
-				bs = append(bs, s.Name)
-			}
-		}
-		return bs
+	out := []string{augerName(initial)}
+	for _, b := range others {
+		out = append(out, icdName(initial, b))
 	}
-	var out []string
-	for _, a := range initials {
-		out = append(out, augerName(a))
+	for _, b := range others {
+		out = append(out, etmd2Name(initial, b))
 	}
-	for _, a := range initials {
-		for _, b := range others(a) {
-			out = append(out, icdName(a, b))
-		}
-	}
-	for _, a := range initials {
-		for _, b := range others(a) {
-			out = append(out, etmd2Name(a, b))
-		}
-	}
-	for _, a := range initials {
-		if len(others(a)) >= 2 {
-			out = append(out, etmd3Name(a))
-		}
+	if len(others) >= 2 {
+		out = append(out, etmd3Name(initial))
 	}
 	return out
 }

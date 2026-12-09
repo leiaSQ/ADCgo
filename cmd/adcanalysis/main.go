@@ -2,8 +2,8 @@
 //
 // It reads the adcdip{i}.out files of an ADC(2) double-ionization run, maps
 // each final dicationic state's two-hole population onto decay channels
-// (Meitner-Auger / ICD / ETMD) relative to the chosen initial core-ionized
-// site(s), and
+// (Meitner-Auger / ICD / ETMD) relative to a chosen initial core-ionized atom,
+// and
 // writes a channel-resolved stick spectrum as JSON (schema: decay_analyzer_sketch.md §6).
 //
 // Usage:
@@ -11,7 +11,6 @@
 //	ADCanalysis -in examples/h2o -init-atom O -out spec.json
 //	ADCanalysis -in examples/h2o -group "wat=O,H1,H2" -init-atom wat -out -
 //	ADCanalysis -in examples/h2o -group "wat=O,~H1,~H2" -init-atom wat   # discount the H holes
-//	ADCanalysis -in dimer -group "A=..." -group "B=..." -init-atom A,B  # both decay directions
 //	ADCanalysis -in examples/h2o                              # prompt for grouping + initial site
 //	ADCanalysis -mode sip -in examples/SIP -out sip.json      # single-ionization (per-orbital) spectrum
 //
@@ -21,10 +20,9 @@
 //
 // The DIP pipeline is parse -> classify -> spectrum -> JSON. The population columns
 // are grouped into decay sites (via -group, or interactively on a terminal),
-// the initial ionization site(s) are chosen (via -init-atom or interactively), and
+// the initial ionization site is chosen (via -init-atom or interactively), and
 // channels — Meitner-Auger@A, ICD:A->B, ETMD(2):A->B, ETMD(3)@A — are resolved
-// against each. Several initial sites (a comma list, or "all") give every
-// direction, each site at a 1/N share of the state's intensity. Channel
+// against it. Channel
 // thresholds and the singlet:triplet ratio are configurable via flags.
 package main
 
@@ -58,7 +56,7 @@ func run() error {
 	var (
 		mode        = flag.String("mode", "dip", "analysis mode: \"dip\" (double ionization, adcdip*.out) or \"sip\" (single ionization, ADC.out)")
 		inDir       = flag.String("in", "", "input directory containing adcdip*.out + dip.in (dip), or ADC.out + scf_adc.in (sip)")
-		initAtom    = flag.String("init-atom", "O", "initial core-ionized site: a site name, a comma list (\"A,B\"), or \"all\"; several sites give every decay direction (ICD:A->B and ICD:B->A, ETMD(2):A->B and ETMD(2):B->A), each at a 1/N share of the state's intensity. Prompted interactively if omitted on a terminal")
+		initAtom    = flag.String("init-atom", "O", "initial core-ionized site name; prompted interactively if omitted on a terminal")
 		initOrbital = flag.String("init-orbital", "", "optional initial orbital label, e.g. \"1s\" (metadata only)")
 		outPath     = flag.String("out", "spec.json", "output JSON path, or \"-\" for stdout")
 		minWeight   = flag.Float64("min-weight", 0, "drop channels with weight <= this (default removes zero/rounding-noise)")
@@ -140,7 +138,7 @@ func run() error {
 	if !wasSet["init-atom"] && in != nil {
 		initSite = promptInitial(os.Stderr, in, sites, initSite)
 	}
-	if _, err := classify.ResolveInitialSites(initSite, sites); err != nil {
+	if err := classify.ValidateInitialAtom(initSite, sites); err != nil {
 		return err
 	}
 
@@ -433,21 +431,20 @@ func promptGrouping(w io.Writer, in *bufio.Scanner, columns []string) []model.Si
 	return sites
 }
 
-// promptInitial asks for the initial ionization site(s), defaulting to def
-// (falling back to the first site if def does not resolve). The answer is one
-// site, a comma list, or "all"; it is returned as typed once
-// classify.ResolveInitialSites accepts it, and the builder resolves it again.
+// promptInitial asks which site is the initial ionization site, defaulting to
+// def (falling back to the first site if def is not one of them).
 func promptInitial(w io.Writer, in *bufio.Scanner, sites []model.Site, def string) string {
 	names := make([]string, len(sites))
+	has := make(map[string]bool, len(sites))
 	for i, s := range sites {
 		names[i] = s.Name
+		has[s.Name] = true
 	}
-	if _, err := classify.ResolveInitialSites(def, sites); err != nil && len(names) > 0 {
+	if !has[def] && len(names) > 0 {
 		def = names[0]
 	}
 	for {
-		fmt.Fprintf(w, "\nSites: %s\nInitial ionization site(s)? One site, a comma list, or %q for both/every direction [%s]: ",
-			strings.Join(names, ", "), classify.AllInitialSites, def)
+		fmt.Fprintf(w, "\nSites: %s\nInitial ionization site? [%s]: ", strings.Join(names, ", "), def)
 		if !in.Scan() {
 			return def
 		}
@@ -455,11 +452,10 @@ func promptInitial(w io.Writer, in *bufio.Scanner, sites []model.Site, def strin
 		if ans == "" {
 			return def
 		}
-		_, err := classify.ResolveInitialSites(ans, sites)
-		if err == nil {
+		if has[ans] {
 			return ans
 		}
-		fmt.Fprintf(w, "  %v\n", err)
+		fmt.Fprintf(w, "  %q is not a site\n", ans)
 	}
 }
 

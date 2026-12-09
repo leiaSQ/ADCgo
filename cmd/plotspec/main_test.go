@@ -367,23 +367,315 @@ func TestCoincidentDashes(t *testing.T) {
 	}
 }
 
-// The key gap is sized from channelKeyRows, so every entry must land in some row and
-// a narrow figure must wrap rather than overflow.
-func TestChannelKeyRowsWrap(t *testing.T) {
+// The key gap is sized from layoutKey, so every entry must land in some row. A key too
+// wide for one row becomes a grid with a row per decay family; one that fits stays a row.
+func TestLayoutKeyFamilyRows(t *testing.T) {
 	order := []string{"Meitner-Auger@A", "Meitner-Auger@B", "ICD:A->B", "ICD:B->A",
-		"ETMD(2):A->B", "ETMD(2):B->A"}
-	rows, lh := channelKeyRows(4*vg.Inch, order)
-	if lh <= 0 {
-		t.Fatalf("line height %v", lh)
+		"ETMD(2):A->B", "ETMD(2):B->A", unresolvedChannel}
+	lay := layoutKey(4.5*vg.Inch, "(c)", order, keyFamily)
+	if lay.lh <= 0 || len(lay.colW) != 2 || lay.width > 4.5*vg.Inch {
+		t.Fatalf("layout %+v", lay)
 	}
-	n := 0
-	for _, r := range rows {
-		n += len(r)
+	want := [][]string{order[0:2], order[2:4], order[4:6], order[6:]}
+	if len(lay.rows) != len(want) {
+		t.Fatalf("rows = %v, want %v", lay.rows, want)
 	}
-	if n != len(order) {
-		t.Errorf("rows hold %d entries, want %d", n, len(order))
+	for i := range want {
+		if strings.Join(lay.rows[i], "|") != strings.Join(want[i], "|") {
+			t.Errorf("row %d = %v, want %v", i, lay.rows[i], want[i])
+		}
 	}
-	if len(rows) < 2 {
-		t.Errorf("6 entries in 4 in should wrap, got %d row(s)", len(rows))
+	// Families of one fill rows instead of taking a row each.
+	mech := layoutKey(4.5*vg.Inch, "", []string{"Meitner-Auger", "ICD", "ETMD(2)", unresolvedChannel}, keyFamily)
+	if len(mech.rows) != 2 || len(mech.rows[0]) != 3 {
+		t.Errorf("mechanism key rows = %v, want three entries then one", mech.rows)
+	}
+	one := layoutKey(6*vg.Inch, "", order[:3], keyFamily)
+	if len(one.rows) != 1 || one.colW != nil {
+		t.Errorf("three entries in 6 in should be one natural row, got %+v", one)
+	}
+}
+
+func TestLabelRuns(t *testing.T) {
+	for _, tc := range []struct {
+		label string
+		want  []labelRun
+	}{
+		{"A^-1 B^-1", []labelRun{{text: "A"}, {text: "1", sup: true, neg: true}, {text: " B"}, {text: "1", sup: true, neg: true}}},
+		{"ICD:A->B", []labelRun{{text: "ICD:A"}, {arrow: true}, {text: "B"}}},
+		{"Meitner-Auger@A", []labelRun{{text: "Meitner-Auger@A"}}},
+		{"x^y", []labelRun{{text: "x^y"}}},
+	} {
+		got := labelRuns(tc.label)
+		if len(got) != len(tc.want) {
+			t.Errorf("%q: runs = %+v, want %+v", tc.label, got, tc.want)
+			continue
+		}
+		for i := range tc.want {
+			if got[i] != tc.want[i] {
+				t.Errorf("%q: run %d = %+v, want %+v", tc.label, i, got[i], tc.want[i])
+			}
+		}
+	}
+	// Every character handed to the font must be ASCII: the PDF backend's one-byte
+	// text encoding garbles anything else.
+	for _, label := range []string{"A^-2", "ETMD(2):A->B", "A^-1 B^-1", unresolvedChannel} {
+		for _, r := range labelRuns(label) {
+			for _, c := range r.text {
+				if c > 0x7e {
+					t.Errorf("%q: run %q holds non-ASCII %q", label, r.text, c)
+				}
+			}
+		}
+	}
+}
+
+// Hole classes take the hue of the mechanism they are the final states of, and the two
+// one-site classes are two shades of it.
+func TestHoleClassColors(t *testing.T) {
+	_, dip := holeSpectra()
+	fam := holeClassFamily(dip)
+	if fam == nil || fam("A^-2") != "Meitner-Auger" || fam("B^-2") != "Meitner-Auger" || fam("A^-1 B^-1") != "ICD" {
+		t.Fatal("hole classes not mapped to their final-state family")
+	}
+	col := channelColorsBy([]string{"A^-2", "B^-2", "A^-1 B^-1"}, fam)
+	if col["A^-1 B^-1"] != palette(1) {
+		t.Errorf("two-site class = %v, want the ICD hue %v", col["A^-1 B^-1"], palette(1))
+	}
+	if col["A^-2"] == col["B^-2"] || col["A^-2"] == palette(1) {
+		t.Errorf("one-site classes = %v, %v: want two shades of the Meitner-Auger hue", col["A^-2"], col["B^-2"])
+	}
+	if holeClassFamily(&spectrum{Lines: []specLine{{Channel: "ICD:A->B"}}}) != nil {
+		t.Error("a spectrum without hole sites is not hole-resolved")
+	}
+}
+
+func TestDecayChannelNames(t *testing.T) {
+	for _, tc := range []struct{ x, a, b, want string }{
+		{"A", "A", "A", "Meitner-Auger@A"},
+		{"A", "B", "B", "ETMD(2):A->B"},
+		{"A", "A", "B", "ICD:A->B"},
+		{"A", "B", "A", "ICD:A->B"},
+		{"A", "B", "C", "ETMD(3)@A"},
+	} {
+		if got := decayChannel(tc.x, tc.a, tc.b); got != tc.want {
+			t.Errorf("decayChannel(%s, %s, %s) = %q, want %q", tc.x, tc.a, tc.b, got, tc.want)
+		}
+	}
+}
+
+// holeSpectra is a two-site system whose initial holes are NOT symmetric: the 25 eV SIP
+// state has its hole mostly on A, the 27 eV one entirely on B.
+func holeSpectra() (*spectrum, *spectrum) {
+	sip := &spectrum{Lines: []specLine{
+		{Energy: 25, Intensity: 0.6, Channel: "A^-1", Sites: []string{"A"}},
+		{Energy: 25, Intensity: 0.2, Channel: "B^-1", Sites: []string{"B"}},
+		{Energy: 27, Intensity: 0.0, Channel: "A^-1", Sites: []string{"A"}},
+		{Energy: 27, Intensity: 0.5, Channel: "B^-1", Sites: []string{"B"}},
+	}}
+	dip := &spectrum{Lines: []specLine{
+		{Energy: 18, Intensity: 0.3, Channel: "A^-2", Sites: []string{"A", "A"}},
+		{Energy: 19, Intensity: 0.2, Channel: "B^-2", Sites: []string{"B", "B"}},
+		{Energy: 17, Intensity: 0.5, Channel: "A^-1 B^-1", Sites: []string{"A", "B"}},
+	}}
+	dip.Meta.SingletTripletRatio = 1
+	return sip, dip
+}
+
+// The directional curves are a split of the undirected spectrum: they add up to it, and
+// they differ between directions because the initial holes do.
+func TestDirectionalSigmasSplitTheTotal(t *testing.T) {
+	sip, dip := holeSpectra()
+	cp := eesCurveParams{fwhm: 1, points: 400, pad: 3, xRange: "0-12", absolute: true}
+	total, err := eesElectronCurve(sip, dip, cp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp.decay = splitDirectional
+	dir, err := eesElectronCurve(sip, dip, cp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"Meitner-Auger@A", "Meitner-Auger@B", "ICD:A->B", "ICD:B->A", "ETMD(2):A->B", "ETMD(2):B->A"}
+	if strings.Join(dir.order, ",") != strings.Join(want, ",") {
+		t.Fatalf("order = %v, want %v", dir.order, want)
+	}
+	peak := 0.0
+	for i := range total.eGrid {
+		var tot, sum float64
+		for _, ch := range total.order {
+			tot += total.sigmas[ch][i]
+		}
+		for _, ch := range dir.order {
+			sum += dir.sigmas[ch][i]
+		}
+		peak = math.Max(peak, tot)
+		if math.Abs(tot-sum) > 1e-12*math.Max(1, tot) {
+			t.Fatalf("eps=%.3f: directional sum %.15g, undirected %.15g", total.eGrid[i], sum, tot)
+		}
+	}
+	if peak == 0 {
+		t.Fatal("empty spectrum: the test window misses the decay")
+	}
+	if coincidentDashes([]string{"ICD:A->B", "ICD:B->A"}, dir.sigmas)["ICD:B->A"] != nil {
+		t.Error("ICD:A->B and ICD:B->A coincide although the initial holes differ")
+	}
+}
+
+// The SIP share adcgo could not locate gets no direction: it is its own curve, and the
+// split still sums to the undirected total.
+func TestDirectionalKeepsUnresolvedApart(t *testing.T) {
+	sip, dip := holeSpectra()
+	sip.Lines = append(sip.Lines, specLine{Energy: 26, Intensity: 0.3, Channel: unresolvedChannel})
+	cp := eesCurveParams{fwhm: 1, points: 400, pad: 3, xRange: "0-12", absolute: true}
+	total, err := eesElectronCurve(sip, dip, cp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp.decay = splitDirectional
+	dir, err := eesElectronCurve(sip, dip, cp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if last := dir.order[len(dir.order)-1]; last != unresolvedChannel {
+		t.Fatalf("order = %v, want the unresolved curve last", dir.order)
+	}
+	if maxSlice(dir.sigmas[unresolvedChannel]) <= 0 {
+		t.Error("the unresolved share draws an empty curve")
+	}
+	for i := range total.eGrid {
+		var tot, sum float64
+		for _, ch := range total.order {
+			tot += total.sigmas[ch][i]
+		}
+		for _, ch := range dir.order {
+			sum += dir.sigmas[ch][i]
+		}
+		if math.Abs(tot-sum) > 1e-12*math.Max(1, tot) {
+			t.Fatalf("eps=%.3f: directional sum %.15g, undirected %.15g", total.eGrid[i], sum, tot)
+		}
+	}
+	if err := checkHoleSites(sip, 1, "sip"); err != nil {
+		t.Errorf("an unresolved SIP line must be accepted: %v", err)
+	}
+}
+
+// Summed over directions the curves are the mechanisms, and they still add up to the
+// undirected total. With two sites an unresolved vacancy decaying into the two-site
+// class is ICD either way; only its decay into one-site classes stays unresolved.
+func TestMechanismSigmasSumDirections(t *testing.T) {
+	sip, dip := holeSpectra()
+	sip.Lines = append(sip.Lines, specLine{Energy: 26, Intensity: 0.3, Channel: unresolvedChannel})
+	cp := eesCurveParams{fwhm: 1, points: 400, pad: 3, xRange: "0-12", absolute: true}
+	cp.decay = splitDirectional
+	dir, err := eesElectronCurve(sip, dip, cp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp.decay = splitMechanism
+	mech, err := eesElectronCurve(sip, dip, cp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"Meitner-Auger", "ICD", "ETMD(2)", unresolvedChannel}
+	if strings.Join(mech.order, ",") != strings.Join(want, ",") {
+		t.Fatalf("order = %v, want %v", mech.order, want)
+	}
+	for i := range mech.eGrid {
+		ma := dir.sigmas["Meitner-Auger@A"][i] + dir.sigmas["Meitner-Auger@B"][i]
+		etmd := dir.sigmas["ETMD(2):A->B"][i] + dir.sigmas["ETMD(2):B->A"][i]
+		if math.Abs(mech.sigmas["Meitner-Auger"][i]-ma) > 1e-12 || math.Abs(mech.sigmas["ETMD(2)"][i]-etmd) > 1e-12 {
+			t.Fatalf("eps=%.3f: mechanism curves are not the sums over directions", mech.eGrid[i])
+		}
+		var a, b float64
+		for _, ch := range dir.order {
+			a += dir.sigmas[ch][i]
+		}
+		for _, ch := range mech.order {
+			b += mech.sigmas[ch][i]
+		}
+		if math.Abs(a-b) > 1e-12*math.Max(1, a) {
+			t.Fatalf("eps=%.3f: mechanism sum %.15g, directional sum %.15g", mech.eGrid[i], b, a)
+		}
+		// The located ICD alone is less than the mechanism's curve, which also holds
+		// the unresolved vacancies' decay into the two-site class.
+		if icd := dir.sigmas["ICD:A->B"][i] + dir.sigmas["ICD:B->A"][i]; mech.sigmas["ICD"][i] < icd-1e-12 {
+			t.Fatalf("eps=%.3f: ICD %.6g below its located part %.6g", mech.eGrid[i], mech.sigmas["ICD"][i], icd)
+		}
+	}
+}
+
+// Panel (b): a one-site stick is Meitner-Auger to the extent the vacancies feeding it
+// sit on its own site and ETMD(2) to the extent they sit on the other; a two-site stick
+// of a two-site system is ICD whole; the parts of a stick sum to it.
+func TestMechanismSticksFollowTheVacancy(t *testing.T) {
+	sip, dip := holeSpectra()
+	// One SIP state far above every final state: 0.6 on A, 0.2 on B, 0.2 unresolved.
+	sip.Lines = []specLine{
+		{Energy: 30, Intensity: 0.6, Channel: "A^-1", Sites: []string{"A"}},
+		{Energy: 30, Intensity: 0.2, Channel: "B^-1", Sites: []string{"B"}},
+		{Energy: 30, Intensity: 0.2, Channel: unresolvedChannel},
+	}
+	st, err := newEESSetup(sip, dip, eesCurveParams{fwhm: 1, points: 600, pad: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sites, _, _ := holeSites(sip, dip)
+	lines, order := mechanismSticks(dip.Lines, sites, newVacancyFeed(sip, sites, st))
+	if strings.Join(order, ",") != "Meitner-Auger,ICD,ETMD(2),"+unresolvedChannel {
+		t.Fatalf("order = %v", order)
+	}
+	got := map[string]float64{}
+	for _, l := range lines {
+		got[fmt.Sprintf("%g/%s", l.Energy, l.Channel)] += l.Intensity
+	}
+	for key, want := range map[string]float64{
+		"18/Meitner-Auger": 0.3 * 0.6, "18/ETMD(2)": 0.3 * 0.2, "18/" + unresolvedChannel: 0.3 * 0.2, // A^-2
+		"19/Meitner-Auger": 0.2 * 0.2, "19/ETMD(2)": 0.2 * 0.6, "19/" + unresolvedChannel: 0.2 * 0.2, // B^-2
+		"17/ICD": 0.5, // A^-1 B^-1, whatever the vacancy
+	} {
+		if math.Abs(got[key]-want) > 1e-9 {
+			t.Errorf("%s = %.9f, want %.9f", key, got[key], want)
+		}
+	}
+	if len(got) != 7 {
+		t.Errorf("unexpected sticks: %v", got)
+	}
+
+	// A final state above every SIP state is fed by nothing: unassigned, not guessed.
+	dip.Lines = append(dip.Lines, specLine{Energy: 45, Intensity: 0.1, Channel: "A^-2", Sites: []string{"A", "A"}})
+	st, _ = newEESSetup(sip, dip, eesCurveParams{fwhm: 1, points: 600, pad: 3})
+	lines, _ = mechanismSticks(dip.Lines, sites, newVacancyFeed(sip, sites, st))
+	for _, l := range lines {
+		if l.Energy == 45 && l.Channel != unresolvedChannel {
+			t.Errorf("unreachable final state labelled %s", l.Channel)
+		}
+	}
+}
+
+func TestCommonMechanism(t *testing.T) {
+	two, three := []string{"A", "B"}, []string{"A", "B", "C"}
+	if m := commonMechanism(two, "A", "B"); m != "ICD" {
+		t.Errorf("two sites, two-site state: %q, want ICD", m)
+	}
+	if m := commonMechanism(two, "A", "A"); m != "" {
+		t.Errorf("a one-site state depends on the vacancy, got %q", m)
+	}
+	if m := commonMechanism(three, "A", "B"); m != "" {
+		t.Errorf("three sites: ICD or ETMD(3) depending on the vacancy, got %q", m)
+	}
+}
+
+func TestCheckHoleSites(t *testing.T) {
+	sip, dip := holeSpectra()
+	if err := checkHoleSites(sip, 1, "sip"); err != nil {
+		t.Error(err)
+	}
+	if err := checkHoleSites(dip, 2, "dip"); err != nil {
+		t.Error(err)
+	}
+	bare := &spectrum{Lines: []specLine{{Energy: 20, Intensity: 1, Channel: "states"}}}
+	if err := checkHoleSites(bare, 1, "bare"); err == nil {
+		t.Error("a spectrum without hole sites must be rejected")
 	}
 }

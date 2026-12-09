@@ -1,8 +1,8 @@
 // Package spectrum turns solved ADCgo sectors into the decay-channel stick
 // spectrum JSON. It absorbs the classify + spectrum layer of the sibling tool
 // ADCanalysis: each dicationic (DIP) state's atom-resolved two-hole population is
-// routed onto named decay channels (Meitner-Auger / ICD / ETMD) relative to the
-// chosen initial core-ionized site(s), and flattened into one stick per (state, channel).
+// routed onto named decay channels (Meitner-Auger / ICD / ETMD) relative to a
+// chosen initial core-ionized site, and flattened into one stick per (state, channel).
 // Single-ionization (SIP) states flatten per occupied orbital instead.
 //
 // The emitted JSON matches ADCanalysis's schema field-for-field (Meta / Channels
@@ -11,8 +11,6 @@
 // the in-memory analyze.Sector / analyze.SIPSector directly — there is no text
 // round-trip.
 package spectrum
-
-import "strings"
 
 // Site is a user-defined decay unit: a named group of one or more population
 // columns (the analyze.Pop atom names like "O", "H1"). It is the unit channels
@@ -43,6 +41,9 @@ type Site struct {
 type Channel struct {
 	Name   string
 	Weight float64
+	// Sites names where the holes sit, for a hole-resolved channel (FinalHoles):
+	// [A, A] for A^-2, [A, B] for A^-1 B^-1. Empty for a decay channel.
+	Sites []string
 }
 
 // Row is a state's two-hole population decomposition, keyed by group / group-pair
@@ -68,23 +69,12 @@ func (r Row) Sum() float64 {
 	return s
 }
 
-// Ionization records the initial core-ionized site(s) (and optionally the
-// specific orbital) that channels are defined relative to. Atom is the site, or
-// the comma-joined list when there are several; Atoms lists them individually
-// and is set only then, so a single-site document is unchanged.
+// Ionization records the initial core-ionized site (and optionally the specific
+// orbital) that channels are defined relative to. A hole-resolved spectrum (see
+// BuildDIPHoles, BuildSIPHoles) assumes no initial site and leaves it empty.
 type Ionization struct {
-	Atom    string   `json:"atom"`
-	Atoms   []string `json:"atoms,omitempty"`
-	Orbital string   `json:"orbital,omitempty"`
-}
-
-// newIonization records the resolved initial sites in the Meta header.
-func newIonization(initials []string, orbital string) Ionization {
-	ion := Ionization{Atom: strings.Join(initials, ","), Orbital: orbital}
-	if len(initials) > 1 {
-		ion.Atoms = initials
-	}
-	return ion
+	Atom    string `json:"atom"`
+	Orbital string `json:"orbital,omitempty"`
 }
 
 // Meta is the run-level header of the spectrum. Fields that were not supplied
@@ -110,6 +100,10 @@ type Line struct {
 	Irrep     int     `json:"irrep"`
 	StateRef  string  `json:"state_ref"`
 	PSPercent float64 `json:"ps_percent"`
+	// Sites is set only in a hole-resolved spectrum (BuildDIPHoles, BuildSIPHoles):
+	// the site of each hole, two for a DIP final state ([A, A] or [A, B]) and one
+	// for a SIP state ([A]). The plotting layer pairs them into decay directions.
+	Sites []string `json:"sites,omitempty"`
 }
 
 // Spectrum is the full JSON document.

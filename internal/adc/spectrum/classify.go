@@ -21,11 +21,11 @@
 // once those sites are defined. This is a verbatim port of ADCanalysis's
 // internal/classify (which the same test suite guards here).
 //
-// The DIP populations alone cannot say which site held the initial vacancy: the
-// two-site A/B weight is ICD:A->B if the vacancy was on A and ICD:B->A if it was
-// on B. ClassifyAll therefore resolves the row against several initial sites and
-// gives each an equal 1/N share, so both directions appear and the state's total
-// intensity is unchanged.
+// Every label above assumes the initial vacancy is on A. A DIP final state does
+// not record where the vacancy was, so FinalHoles offers the assumption-free
+// alternative: the state is split only by where its two holes sit (A^-2, A^-1
+// B^-1). The direction of a decay then has to come from the initial state's own
+// hole, which is what BuildSIPHoles resolves.
 package spectrum
 
 import (
@@ -203,99 +203,26 @@ func ValidateInitialAtom(initialAtom string, sites []Site) error {
 		initialAtom, strings.Join(names, ", "))
 }
 
-// AllInitialSites is the -init-atom value that selects every site as an initial
-// ionization site.
-const AllInitialSites = "all"
-
-// ResolveInitialSites turns an -init-atom value into the list of initial
-// ionization sites: a comma-separated list of site names ("A,B"), or
-// AllInitialSites for every site in `sites` order. Names are trimmed, duplicates
-// dropped, and each is validated against sites.
-func ResolveInitialSites(spec string, sites []Site) ([]string, error) {
-	if strings.EqualFold(strings.TrimSpace(spec), AllInitialSites) {
-		if len(sites) == 0 {
-			return nil, fmt.Errorf("-init-atom %s: no sites defined", AllInitialSites)
-		}
-		out := make([]string, len(sites))
-		for i, s := range sites {
-			out[i] = s.Name
-		}
-		return out, nil
-	}
-	var out []string
-	seen := make(map[string]bool)
-	for name := range strings.SplitSeq(spec, ",") {
-		name = strings.TrimSpace(name)
-		if name == "" || seen[name] {
-			continue
-		}
-		if err := ValidateInitialAtom(name, sites); err != nil {
-			return nil, err
-		}
-		seen[name] = true
-		out = append(out, name)
-	}
-	if len(out) == 0 {
-		return nil, fmt.Errorf("no initial ionization site given (want a site name, a comma list, or %q)", AllInitialSites)
-	}
-	return out, nil
-}
-
-// ClassifyAll resolves one state's row against every initial site in initials
-// and returns the union of their channels, each weight scaled by 1/len(initials).
-// The population data cannot tell which site held the initial vacancy, so each
-// candidate gets an equal share: both directions of ICD and ETMD(2) appear, and
-// the summed intensity equals that of a single-site classification. With one
-// initial site it is exactly Classify. The opts thresholds act on each site's
-// unscaled weights, as they do in Classify.
-func ClassifyAll(initials []string, sites []Site, row Row, opts Options) []Channel {
-	if len(initials) == 1 {
-		return Classify(initials[0], sites, row, opts)
-	}
-	share := 1 / float64(len(initials))
-	var out []Channel
-	for _, a := range initials {
-		for _, c := range Classify(a, sites, row, opts) {
-			c.Weight *= share
-			out = append(out, c)
+// CanonicalChannels lists every channel Classify can produce for the initial
+// site and these sites, in the order Classify emits them: Meitner-Auger@A, then
+// ICD:A->B for each other site, then ETMD(2):A->B for each other site, then
+// ETMD(3)@A when there are at least two other sites.
+func CanonicalChannels(initial string, sites []Site) []string {
+	var others []string
+	for _, s := range sites {
+		if s.Name != initial {
+			others = append(others, s.Name)
 		}
 	}
-	return out
-}
-
-// CanonicalChannels lists every channel ClassifyAll can produce for these
-// initial sites, grouped by family so a plot key reads Meitner-Auger, ICD,
-// ETMD(2), ETMD(3): within a family the initial sites keep their given order and
-// the partners their `sites` order. ETMD(2):A->B needs a site B other than A,
-// ETMD(3)@A needs two, matching Classify's gating.
-func CanonicalChannels(initials []string, sites []Site) []string {
-	others := func(a string) []string {
-		var bs []string
-		for _, s := range sites {
-			if s.Name != a {
-				bs = append(bs, s.Name)
-			}
-		}
-		return bs
+	out := []string{augerName(initial)}
+	for _, b := range others {
+		out = append(out, icdName(initial, b))
 	}
-	var out []string
-	for _, a := range initials {
-		out = append(out, augerName(a))
+	for _, b := range others {
+		out = append(out, etmd2Name(initial, b))
 	}
-	for _, a := range initials {
-		for _, b := range others(a) {
-			out = append(out, icdName(a, b))
-		}
-	}
-	for _, a := range initials {
-		for _, b := range others(a) {
-			out = append(out, etmd2Name(a, b))
-		}
-	}
-	for _, a := range initials {
-		if len(others(a)) >= 2 {
-			out = append(out, etmd3Name(a))
-		}
+	if len(others) >= 2 {
+		out = append(out, etmd3Name(initial))
 	}
 	return out
 }
@@ -418,6 +345,121 @@ func keep(weight, total float64, opts Options) bool {
 	}
 	return true
 }
+
+// FinalHoles splits one state's site-keyed row (see Regroup) by where its two
+// holes sit, without assuming an initial site: one channel per site with both
+// holes on it (HoleName2, "A^-2") and one per pair of sites with a hole on each
+// (HoleName11, "A^-1 B^-1"). Each channel carries its sites. The order is the
+// one-site channels in `sites` order, then the pairs (A before B in `sites`
+// order), then any site or pair the row names outside `sites` alphabetically;
+// opts filters as in Classify. The weights are the row's own, so they sum to the
+// row total.
+func FinalHoles(sites []Site, row Row, opts Options) []Channel {
+	total := row.Sum()
+	rank := make(map[string]int, len(sites))
+	for i, s := range sites {
+		rank[s.Name] = i
+	}
+	before := func(a, b string) bool {
+		ra, oka := rank[a]
+		rb, okb := rank[b]
+		switch {
+		case oka && okb:
+			return ra < rb
+		case oka != okb:
+			return oka
+		default:
+			return a < b
+		}
+	}
+
+	var out []Channel
+	add := func(c Channel) {
+		if keep(c.Weight, total, opts) {
+			out = append(out, c)
+		}
+	}
+
+	ones := make([]string, 0, len(row.OneSite))
+	for _, s := range sites {
+		ones = append(ones, s.Name)
+	}
+	var extra []string
+	for name := range row.OneSite {
+		if _, ok := rank[name]; !ok {
+			extra = append(extra, name)
+		}
+	}
+	sort.Strings(extra)
+	ones = append(ones, extra...)
+	for _, a := range ones {
+		add(Channel{Name: HoleName2(a), Weight: row.OneSite[a], Sites: []string{a, a}})
+	}
+
+	type pair struct{ a, b string }
+	weights := make(map[pair]float64)
+	for key, w := range row.TwoSite {
+		a, b, ok := splitPair(key)
+		if !ok {
+			continue
+		}
+		if before(b, a) {
+			a, b = b, a
+		}
+		weights[pair{a, b}] += w
+	}
+	var pairs []pair
+	for i := range sites {
+		for j := i + 1; j < len(sites); j++ {
+			pairs = append(pairs, pair{sites[i].Name, sites[j].Name})
+		}
+	}
+	listed := make(map[pair]bool, len(pairs))
+	for _, p := range pairs {
+		listed[p] = true
+	}
+	var extraPairs []pair
+	for p := range weights {
+		if !listed[p] {
+			extraPairs = append(extraPairs, p)
+		}
+	}
+	sort.Slice(extraPairs, func(i, j int) bool {
+		if extraPairs[i].a != extraPairs[j].a {
+			return extraPairs[i].a < extraPairs[j].a
+		}
+		return extraPairs[i].b < extraPairs[j].b
+	})
+	for _, p := range append(pairs, extraPairs...) {
+		add(Channel{Name: HoleName11(p.a, p.b), Weight: weights[p], Sites: []string{p.a, p.b}})
+	}
+	return out
+}
+
+// CanonicalHoles lists every channel FinalHoles can produce for these sites, in
+// its order.
+func CanonicalHoles(sites []Site) []string {
+	var out []string
+	for _, s := range sites {
+		out = append(out, HoleName2(s.Name))
+	}
+	for i := range sites {
+		for j := i + 1; j < len(sites); j++ {
+			out = append(out, HoleName11(sites[i].Name, sites[j].Name))
+		}
+	}
+	return out
+}
+
+// HoleName1 labels a one-hole (SIP) state's share on site A: "A^-1".
+func HoleName1(a string) string { return a + "^-1" }
+
+// HoleName2 labels a final state's share with both holes on site A: "A^-2".
+func HoleName2(a string) string { return a + "^-2" }
+
+// HoleName11 labels a final state's share with one hole on A and one on B:
+// "A^-1 B^-1".
+func HoleName11(a, b string) string { return a + "^-1 " + b + "^-1" }
 
 // augerName builds the "Meitner-Auger@A" label.
 func augerName(a string) string { return "Meitner-Auger@" + a }

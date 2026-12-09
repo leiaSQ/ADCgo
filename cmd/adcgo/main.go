@@ -123,7 +123,8 @@ func main() {
 
 	doSpectrum := flag.Bool("spectrum", false, "emit a stick spectrum instead of the solver document (needs -dip or -sip). DIP with -mo gives decay channels; without -mo it falls back to the bare per-state spectrum. SIP decomposes per orbital")
 	doBare := flag.Bool("bare", false, "emit a bare per-state stick spectrum (energy + pole strength, one \"states\" channel) instead of decay-channel/per-orbital classification; implies -spectrum")
-	initAtom := flag.String("init-atom", "O", "initial core-ionized site for DIP decay channels: a site name, a comma list (\"A,B\"), or \"all\"; several sites give every decay direction (ICD:A->B and ICD:B->A, ETMD(2):A->B and ETMD(2):B->A), each at a 1/N share of the state's intensity. -fano takes one site. Overridden by the interactive prompt")
+	doHoles := flag.Bool("holes", false, "a hole-resolved spectrum that assumes no initial site; implies -spectrum and needs -mo. DIP: each final state split by where its two holes sit (A^-2, A^-1 B^-1). SIP: each state split by where its hole sits (A^-1), from a Mulliken analysis of its listed main-space overlaps; the share below -coeff-thresh is left as \"vacancy site unresolved\". plotspec -mode panel -directional pairs the two into direction-resolved decay channels")
+	initAtom := flag.String("init-atom", "O", "initial core-ionized site for DIP decay channels (overridden by the interactive prompt). Ignored with -holes, which assumes no initial site")
 	initOrbital := flag.String("init-orbital", "", "optional initial-orbital label recorded in the spectrum meta")
 	stRatio := flag.Float64("st-ratio", 3.0, "singlet:triplet ratio recorded in the spectrum meta for the plotting layer")
 	molecule := flag.String("molecule", "", "molecule label recorded in the spectrum meta (used in the plot title)")
@@ -247,6 +248,35 @@ func main() {
 			fmt.Fprintln(os.Stderr, "adcgo: -convert needs exactly one of -dip or -sip")
 			os.Exit(2)
 		}
+		// -holes splits a saved document by where its holes sit. Both kinds need the sidecar:
+		// DIP to group its per-atom populations into sites, SIP to locate each state's hole.
+		if *doHoles {
+			if *moPath == "" || *doBare {
+				fmt.Fprintln(os.Stderr, "adcgo: -holes needs -mo and excludes -bare")
+				os.Exit(2)
+			}
+			md, err := mo.ReadCanonical(*moPath)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "adcgo:", err)
+				os.Exit(1)
+			}
+			cfg := specConfig{
+				enabled: true, holes: true, stRatio: *stRatio,
+				molecule: *molecule, basis: *basisLabel, pointGroup: *pointGroup,
+				groups: groups.sites, interactive: groups.interactive,
+				classify: spectrum.Options{MinWeight: *minWeight, MinFraction: *minFraction, IncludeZero: *includeZero},
+			}
+			if *doDIP {
+				err = runDIPGroupedConvert(*convert, md, cfg, *out)
+			} else {
+				err = runSIPHolesConvert(*convert, md, cfg, *out)
+			}
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "adcgo:", err)
+				os.Exit(1)
+			}
+			return
+		}
 		// A DIP solver document written with -mo already carries per-atom two-hole
 		// populations, so -group/-spectrum can regroup it into a decay-channel spectrum
 		// with no re-solve (the populations, not the eigenvectors, are what the classifier
@@ -294,7 +324,12 @@ func main() {
 	}
 
 	// -bare is shorthand for a spectrum without decay-channel/per-orbital classification.
-	doSpec := *doSpectrum || *doBare
+	doSpec := *doSpectrum || *doBare || *doHoles
+
+	if *doHoles && (*moPath == "" || *doBare) {
+		fmt.Fprintln(os.Stderr, "adcgo: -holes needs -mo and excludes -bare")
+		os.Exit(2)
+	}
 
 	if doSpec && !*doDIP && !*doSIP {
 		fmt.Fprintln(os.Stderr, "adcgo: -spectrum/-bare needs -dip or -sip")
@@ -323,6 +358,7 @@ func main() {
 	specCfg := specConfig{
 		enabled:     doSpec,
 		bare:        *doBare,
+		holes:       *doHoles,
 		initAtom:    *initAtom,
 		initOrbital: *initOrbital,
 		stRatio:     *stRatio,
@@ -1240,6 +1276,28 @@ func runDIPGroupedConvert(path string, md *mo.Data, cfg specConfig, out string) 
 	return emitJSON(spec, out)
 }
 
+// runSIPHolesConvert reads a saved SIP solver document and re-emits it as a hole-resolved
+// stick spectrum (buildSIPHolesSpectrum) without re-solving: the document's main-space
+// overlaps and the MO sidecar are all the hole analysis needs.
+func runSIPHolesConvert(path string, md *mo.Data, cfg specConfig, out string) error {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	var doc SIPDocument
+	if err := json.Unmarshal(b, &doc); err != nil {
+		return fmt.Errorf("parse %s as a SIP solver document: %w", path, err)
+	}
+	if len(doc.Sectors) == 0 {
+		return fmt.Errorf("%s has no sectors (is it a -sip solver document?)", path)
+	}
+	spec, err := buildSIPHolesSpectrum(doc.Sectors, md, cfg)
+	if err != nil {
+		return err
+	}
+	return emitJSON(spec, out)
+}
+
 // emitJSON writes v as indented JSON to out (stdout when out == "").
 // -format values. json is ADCgo's native document; ref is theADCcode's own state list.
 const (
@@ -1625,6 +1683,13 @@ func runSIP(d *fcidump.Data, cfg sipConfig) error {
 	if cfg.spec.enabled {
 		if cfg.spec.bare {
 			return emitJSON(spectrum.BuildBareSIP(doc.Sectors, spectrum.BareOptions{}), cfg.out)
+		}
+		if cfg.spec.holes {
+			spec, err := buildSIPHolesSpectrum(doc.Sectors, md, cfg.spec)
+			if err != nil {
+				return err
+			}
+			return emitJSON(spec, cfg.out)
 		}
 		spec, err := spectrum.BuildSIP(doc.Sectors, d.OrbSym, spectrum.SIPOptions{
 			Molecule:   cfg.spec.molecule,

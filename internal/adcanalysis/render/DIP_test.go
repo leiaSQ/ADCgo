@@ -109,36 +109,3 @@ func TestBuildRejectsUnknownAtom(t *testing.T) {
 		t.Error("expected error for unknown initial atom")
 	}
 }
-
-// Several initial sites: each gets a 1/N share, so the intensity still sums to
-// the row total, and the meta header lists every site.
-func TestBuildAllInitialSites(t *testing.T) {
-	spec, _, err := BuildDIP([]*model.OutFile{oneFile()}, groups(), DIPOptions{
-		InitialAtom: "all",
-		Classify:    classify.Options{IncludeZero: true},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var sum float64
-	seen := map[string]bool{}
-	for _, l := range spec.Lines {
-		sum += l.Intensity
-		seen[l.Channel] = true
-	}
-	if d := math.Abs(sum - 0.8337); d > 1e-9 {
-		t.Errorf("intensity sum = %.6f, want 0.8337 (|Δ|=%.2e)", sum, d)
-	}
-	for _, ch := range []string{"ICD:O->H1", "ICD:H1->O", "ETMD(2):O->H1", "ETMD(2):H1->O"} {
-		if !seen[ch] {
-			t.Errorf("channel %q missing", ch)
-		}
-	}
-	ion := spec.Meta.InitialIonization
-	if ion.Atom != "O,H1,H2" || len(ion.Atoms) != 3 {
-		t.Errorf("initial_ionization = %+v, want O,H1,H2", ion)
-	}
-	if len(spec.Channels) != 3+6+6+3 {
-		t.Errorf("got %d canonical channels, want 18: %v", len(spec.Channels), spec.Channels)
-	}
-}
