@@ -167,6 +167,7 @@ func solveSIPSpace(ch *chooser, label string, sp *sip.Space, ints *integrals.Sto
 	}
 	if cfg.profile {
 		reportTiming(label, sp.Size(), sp.MainBlockSize(), res.Timing)
+		reportDavidson(label, res)
 	}
 	return res, mx, nil
 }

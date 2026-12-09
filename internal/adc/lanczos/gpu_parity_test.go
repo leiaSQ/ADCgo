@@ -7,13 +7,9 @@ import (
 	"math"
 	"math/rand"
 	"os"
-	"path/filepath"
 	"testing"
 
 	"github.com/leiaSQ/ADCgo/internal/adc/dip"
-	"github.com/leiaSQ/ADCgo/internal/adc/fcidump"
-	"github.com/leiaSQ/ADCgo/internal/adc/integrals"
-	"github.com/leiaSQ/ADCgo/internal/adc/mp"
 	"github.com/leiaSQ/goHPC/backend"
 )
 
@@ -21,7 +17,10 @@ import (
 func gpuBackend(t testing.TB) (backend.Backend, string) {
 	t.Helper()
 	for _, name := range backend.Available() {
-		if name == "gonum" {
+		// A device backend, not merely one other than gonum: the host ones registered
+		// beside it (openblas, bfloat16) sort before cuda and hip, and a parity test
+		// that ran on one of them would pass without touching a GPU.
+		if !backend.MultiDevice(name) {
 			continue
 		}
 		be, err := backend.New(name)
@@ -32,19 +31,6 @@ func gpuBackend(t testing.TB) (backend.Backend, string) {
 	}
 	t.Skip("no accelerated backend registered in this build")
 	return nil, ""
-}
-
-func buildH2OWith(t *testing.T, spin dip.Spin, be backend.Backend) *dip.Matrix {
-	t.Helper()
-	path := filepath.Join("..", "..", "..", "testdata", "h2o.fcidump")
-	d, err := fcidump.ReadFile(path)
-	if err != nil {
-		t.Fatalf("read fcidump: %v", err)
-	}
-	nocc := mp.NOcc(d)
-	eps := mp.OrbitalEnergies(d, nocc)
-	sp := dip.NewSpace(nocc, d.NORB, nil, 0, spin)
-	return dip.New(sp, integrals.New(d, nocc, nil), eps, be)
 }
 
 // TestGPULanczosMatchesDense is the M3 spectrum-parity gate: a full block-Lanczos

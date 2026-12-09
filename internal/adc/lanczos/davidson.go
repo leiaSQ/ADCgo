@@ -172,6 +172,19 @@ func SolveDavidson(op PreconOperator, be backend.Backend, opts Options) Result {
 	be.Copy(basis.ColRange(0, nw).V, tmp)
 	be.Free(tmp)
 
+	// The correction solves, when a reduced-precision unit carries them (mixedprec.go);
+	// nil leaves every correction to Davidson-Liu and the driver bit-for-bit as it was.
+	var inner *innerSolver
+	if opts.InnerQuant != nil {
+		inner = newInnerSolver(op, be, *opts.InnerQuant, dHost, nw)
+	} else if cfg, on := quantEnv(); on {
+		inner = newInnerSolver(op, be, cfg, dHost, nw)
+	}
+	defer inner.release()
+	prevResid := make([]float64, nw) // residuals when each root's last correction was made
+	unitCor := make([]bool, nw)      // that correction came from the unit
+	iters, applyCols := 0, 0
+
 	dim, applied := nw, 0
 	var theta []float64
 	var s backend.Mat // subspace eigenvectors of the last Rayleigh–Ritz (dim × dim)
@@ -181,6 +194,8 @@ func SolveDavidson(op PreconOperator, be backend.Backend, opts Options) Result {
 		// Apply M to the columns added since the last apply (all of them after a restart).
 		t0 := time.Now()
 		op.ApplyBlock(wmat.ColRange(applied, dim), basis.ColRange(applied, dim))
+		iters++
+		applyCols += dim - applied
 		applied = dim
 		tm.Apply += time.Since(t0)
 
@@ -248,6 +263,16 @@ func SolveDavidson(op PreconOperator, be backend.Backend, opts Options) Result {
 			}
 		}
 		nunc := len(unc)
+		// A unit correction is worth its inner applies only if it enters the basis, so the
+		// restart that the orthogonalization below would otherwise discover is taken first.
+		// (Davidson-Liu corrections cost nothing to discard, and testing after the
+		// orthogonalization lets a rank-deficient block still fit, so that path is unchanged.)
+		if inner != nil && dim+nunc > maxdim {
+			be.Copy(basis.ColRange(0, nw).V, ybuf)
+			dim, applied = nw, 0
+			tm.Orth += time.Since(t0)
+			continue
+		}
 		cor := make([]float64, n*nunc) // n×nunc, column-major
 		// Parallel over correction columns: column c writes only cor[c*n:(c+1)*n], so the work
 		// items are disjoint (parallel.Chunks' contract). Bit-identical to the serial form — every
@@ -293,6 +318,28 @@ func SolveDavidson(op PreconOperator, be backend.Backend, opts Options) Result {
 				}
 			}
 		})
+		if inner != nil {
+			// Roots whose last unit correction did not pay for its float64 apply keep the
+			// Davidson-Liu column for one iteration; the rest go to the unit.
+			sel := make([]int, 0, nunc)
+			for c, k := range unc {
+				if unitCor[k] && residNorm[k] > innerGain*prevResid[k] {
+					unitCor[k] = false
+					inner.stats.Fallback++
+					continue
+				}
+				sel = append(sel, c)
+			}
+			tm.Orth += time.Since(t0)
+			t0 = time.Now()
+			ok := inner.correct(cor, sel, unc, theta, be.Download(ybuf), rHost)
+			for i, c := range sel {
+				unitCor[unc[c]] = ok[i]
+			}
+			copy(prevResid, residNorm)
+			tm.Inner += time.Since(t0)
+			t0 = time.Now()
+		}
 		corUp := be.Upload(cor) // n×nunc, column-major
 		corBlk := backend.BlockView{V: corUp, Rows: n, Cols: nunc, Ld: n}
 
@@ -351,5 +398,10 @@ func SolveDavidson(op PreconOperator, be backend.Backend, opts Options) Result {
 	copy(residual, residNorm)
 	tm.Back += time.Since(tBack)
 
-	return Result{Values: values, PS: ps, MainVecs: mainVecs, FullVecs: fullVecs, Residual: residual, Timing: tm}
+	res := Result{Values: values, PS: ps, MainVecs: mainVecs, FullVecs: fullVecs, Residual: residual, Timing: tm,
+		Iters: iters, ApplyCols: applyCols}
+	if inner != nil {
+		res.Inner = inner.stats
+	}
+	return res
 }
