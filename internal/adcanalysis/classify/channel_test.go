@@ -300,123 +300,16 @@ func TestPassiveWaterDiscountsHydrogens(t *testing.T) {
 	}
 }
 
-// dimerSites is a two-fragment system with each fragment one site.
-var dimerSites = []model.Site{{Name: "A"}, {Name: "B"}}
-
-// dimerRow puts weight in every slot of a two-site system: both holes on A, both
-// on B, and one on each.
-func dimerRow() model.PopRow {
-	return model.PopRow{
-		OneSite: map[string]float64{"A": 0.30, "B": 0.20},
-		TwoSite: map[string]float64{"A/B": 0.50},
+// The canonical list names exactly what Classify can emit, in Classify's order.
+func TestCanonicalChannelsMatchClassify(t *testing.T) {
+	got := CanonicalChannels("O", h2oGroups)
+	chs := Classify("O", h2oGroups, firstStateRow(), Options{IncludeZero: true})
+	if len(got) != len(chs) {
+		t.Fatalf("canonical %v, Classify emitted %d channels", got, len(chs))
 	}
-}
-
-// Both initial sites give both directions of ICD and ETMD(2), each at half
-// weight, and the state's total is unchanged.
-func TestClassifyAllBothDirections(t *testing.T) {
-	chs := ClassifyAll([]string{"A", "B"}, dimerSites, dimerRow(), DefaultOptions())
-	want := map[string]float64{
-		"Meitner-Auger@A": 0.15, // A one-site, vacancy on A
-		"Meitner-Auger@B": 0.10, // B one-site, vacancy on B
-		"ICD:A->B":        0.25,
-		"ICD:B->A":        0.25,
-		"ETMD(2):A->B":    0.10, // B one-site, vacancy on A
-		"ETMD(2):B->A":    0.15, // A one-site, vacancy on B
-	}
-	if len(chs) != len(want) {
-		t.Fatalf("got %d channels %+v, want %d", len(chs), chs, len(want))
-	}
-	var sum float64
-	for _, c := range chs {
-		sum += c.Weight
-		w, ok := want[c.Name]
-		if !ok {
-			t.Errorf("unexpected channel %q", c.Name)
-			continue
+	for i := range chs {
+		if got[i] != chs[i].Name {
+			t.Errorf("channel[%d] = %q, Classify emitted %q", i, got[i], chs[i].Name)
 		}
-		if math.Abs(c.Weight-w) > eps {
-			t.Errorf("%s = %.6f, want %.6f", c.Name, c.Weight, w)
-		}
-	}
-	if d := math.Abs(sum - dimerRow().Sum()); d > eps {
-		t.Errorf("weights sum to %.6f, row total %.6f", sum, dimerRow().Sum())
-	}
-}
-
-// One initial site is exactly Classify: no share is applied.
-func TestClassifyAllSingleSiteIsClassify(t *testing.T) {
-	got := ClassifyAll([]string{"O"}, h2oGroups, firstStateRow(), DefaultOptions())
-	want := Classify("O", h2oGroups, firstStateRow(), DefaultOptions())
-	if len(got) != len(want) {
-		t.Fatalf("got %d channels, want %d", len(got), len(want))
-	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Errorf("channel[%d] = %+v, want %+v", i, got[i], want[i])
-		}
-	}
-}
-
-func TestResolveInitialSites(t *testing.T) {
-	for _, tc := range []struct {
-		spec string
-		want []string
-	}{
-		{"O", []string{"O"}},
-		{"O,H1", []string{"O", "H1"}},
-		{" H2 , O ,H2", []string{"H2", "O"}},
-		{"all", []string{"O", "H1", "H2"}},
-		{"ALL", []string{"O", "H1", "H2"}},
-	} {
-		got, err := ResolveInitialSites(tc.spec, h2oGroups)
-		if err != nil {
-			t.Errorf("%q: %v", tc.spec, err)
-			continue
-		}
-		if len(got) != len(tc.want) {
-			t.Errorf("%q = %v, want %v", tc.spec, got, tc.want)
-			continue
-		}
-		for i := range got {
-			if got[i] != tc.want[i] {
-				t.Errorf("%q = %v, want %v", tc.spec, got, tc.want)
-				break
-			}
-		}
-	}
-	for _, bad := range []string{"", " , ", "N", "O,N"} {
-		if _, err := ResolveInitialSites(bad, h2oGroups); err == nil {
-			t.Errorf("%q should be rejected", bad)
-		}
-	}
-}
-
-// The canonical list is family-major: every Meitner-Auger, then every ICD, then
-// every ETMD(2), then ETMD(3), and it names exactly what ClassifyAll can emit.
-func TestCanonicalChannelsFamilyMajor(t *testing.T) {
-	got := CanonicalChannels([]string{"A", "B"}, dimerSites)
-	want := []string{"Meitner-Auger@A", "Meitner-Auger@B", "ICD:A->B", "ICD:B->A",
-		"ETMD(2):A->B", "ETMD(2):B->A"}
-	if len(got) != len(want) {
-		t.Fatalf("got %v, want %v", got, want)
-	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Errorf("channel[%d] = %q, want %q", i, got[i], want[i])
-		}
-	}
-	canon := make(map[string]bool, len(got))
-	for _, c := range got {
-		canon[c] = true
-	}
-	for _, c := range ClassifyAll([]string{"A", "B"}, dimerSites, dimerRow(), Options{IncludeZero: true}) {
-		if !canon[c.Name] {
-			t.Errorf("ClassifyAll emitted %q, not in CanonicalChannels", c.Name)
-		}
-	}
-	h2o := CanonicalChannels([]string{"O"}, h2oGroups)
-	if last := h2o[len(h2o)-1]; last != "ETMD(3)@O" {
-		t.Errorf("h2o canonical ends in %q, want ETMD(3)@O", last)
 	}
 }

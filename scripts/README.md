@@ -95,10 +95,12 @@ adcgo -convert naph2.dip.json -dip -spectrum -mo naph2.mo.json \
       -group="A=$A" -group="B=$B" -init-atom A -out naph2.dip.frag.spec.json
 #   -> Meitner-Auger@A / ICD:A->B / ETMD(2):A->B; naph2: 22% / 56% / 22% in the EES window
 
-# BOTH DIRECTIONS: each initial site at a 1/N share, total intensity unchanged
-adcgo -convert naph2.dip.json -dip -spectrum -mo naph2.mo.json \
-      -group="A=$A" -group="B=$B" -init-atom A,B -out naph2.dip.frag2.spec.json
-#   -> Meitner-Auger@A, @B / ICD:A->B, ICD:B->A / ETMD(2):A->B, ETMD(2):B->A
+# BOTH DIRECTIONS: hole-resolved DIP and SIP, no initial site assumed
+adcgo -convert naph2.dip.json -dip -holes -mo naph2.mo.json -group="A=$A" -group="B=$B" -out naph2.dip.holes.json
+adcgo -convert naph2.sip.json -sip -holes -mo naph2.mo.json -group="A=$A" -group="B=$B" -out naph2.sip.holes.json
+plotspec -mode panel -directional -sip naph2.sip.holes.json -dip naph2.dip.holes.json -out naph2_dir.pdf
+#   -> (b) Meitner-Auger / ICD / ETMD(2);  (c) Meitner-Auger@A, @B / ICD:A->B, ICD:B->A / ETMD(2):A->B, ETMD(2):B->A
+#   without -directional: (b) and (c) both Meitner-Auger / ICD / ETMD(2), one shared key
 ```
 
 The classifier routes each state by **where its two holes sit relative to the initially ionized
@@ -108,9 +110,13 @@ sites" is satisfied by almost every state and ETMD(3) swallows the spectrum. Tha
 of the site definition, not physics. With two sites ETMD(3) is structurally impossible.
 
 - `-init-atom` defaults to **"O"** and fails outright on a hydrocarbon ("initial site \"O\" is not one
-  of the defined sites"). With `-group` it takes a SITE name, a comma list, or `all`.
-- One initial site gives one direction only. The populations cannot tell which fragment held the
-  vacancy, so `-init-atom A,B` resolves against both and weights each 1/N.
+  of the defined sites"). With `-group` it takes a SITE name.
+- `-init-atom` gives one direction only, and assumes it: a DIP state cannot say which fragment held
+  the vacancy. `-holes` + `plotspec -directional` takes the direction from each SIP state's own hole.
+- That hole is located only through the overlaps the SIP document lists (`-coeff-thresh`, default
+  0.1). Fragmented inner-valence satellites list few or none, so most of the decaying intensity can
+  end up `vacancy site unresolved`. Re-solve the SIP with a lower threshold: c hides at most
+  nocc·c²·100/ps of a state, so pick c from the weakest state kept (0.001 for 55 occupied, 1% states).
 - Free correctness check on a homodimer: `Meitner-Auger@A` and `ETMD(2):A->B` must be equal by the A<->B symmetry.
   naph2 gives 420.149 each.
 - `-point-group C2` records the point group in the spectrum meta, so `plotspec -panel-sym` can label

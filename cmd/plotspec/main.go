@@ -77,6 +77,9 @@ type specLine struct {
 	Spin      int     `json:"spin"`
 	Irrep     int     `json:"irrep"`
 	StateRef  string  `json:"state_ref"`
+	// Sites is set in a hole-resolved spectrum (adcgo -holes): the site of each hole,
+	// one for a SIP state, two for a DIP final state. -directional reads it.
+	Sites []string `json:"sites"`
 }
 
 // spectrum mirrors the subset of the JSON schema this script needs.
@@ -161,6 +164,7 @@ func run() error {
 		stackInset     = flag.Float64("stack-inset", 0.2, "stack mode: structure-inset width as a fraction of the energy axis; 0 draws no insets")
 		stackTitle     = flag.String("stack-title", "Conformer-resolved single-ionization spectra", "stack mode: figure title")
 	)
+	directional := flag.Bool("directional", false, "panel mode: split panel (c) by the DIRECTION of each decay, with separate keys for panels (b) and (c). Needs hole-resolved spectra (`adcgo -holes`) for both -sip and -dip: the initial vacancy's site comes from each SIP state's own hole (A^-1), the final holes from the DIP state (A^-2, A^-1 B^-1), and the pair names the channel -- Meitner-Auger@A, ICD:A->B, ETMD(2):A->B, ETMD(3)@A. Without it hole-resolved spectra give the mechanisms summed over directions (Meitner-Auger, ICD, ETMD(2), ETMD(3)) in both panels. Either way panel (b) divides each DIP stick among the mechanisms by where the vacancies that feed it sit")
 	dipFamily := flag.Bool("dip-family", false, "panel mode: collapse the DIP decay channels onto their family -- Meitner-Auger, ICD, ETMD -- for panels (b)/(c) and the shared key. `adcgo -convert -dip -spectrum -mo` classifies per atom pair, which on anything larger than a dimer of small molecules means dozens of channels and a key that buries the figure; this keeps the mechanism and three canonical hues")
 	panelSym := flag.Bool("panel-sym", false, "panel mode: group panels (a) and (b) by SYMMETRY -- the SIP sticks by irrep, the DIP sticks by spin multiplicity and irrep -- instead of by the channel labels carried in the spectrum. Reads each line's irrep/spin fields, so it works on a -bare spectrum that has no decay-channel decomposition at all (every stick sits in one \"states\" channel)")
 	irrepLabels := flag.String("irrep-labels", "", "panel mode with -panel-sym: comma-separated irrep names in irrep order, e.g. \"A,B\" for C2. Default is \"irrep N\" -- a spectrum JSON does not record the point group, so Mulliken labels cannot be inferred from it")
@@ -173,6 +177,9 @@ func run() error {
 		activePalette = okabeItoColors
 	}
 
+	if *directional && *mode != "panel" {
+		return fmt.Errorf("-directional applies to -mode panel only")
+	}
 	switch *mode {
 	case "ees-diff":
 		return runEESDiff(eesDiffParams{
@@ -222,6 +229,7 @@ func run() error {
 			twoSiteWeight: *twoSiteW, twoSiteShift: *twoSiteShift,
 			dataOut:  *dataPath,
 			panelSym: *panelSym, irrepLabels: *irrepLabels, dipFamily: *dipFamily,
+			directional: *directional,
 		})
 	case "spectrum":
 		// fall through to the single-spectrum renderer below
@@ -1096,6 +1104,9 @@ type panelParams struct {
 	panelSym                    bool
 	irrepLabels                 string
 	dipFamily                   bool
+	// directional splits panel (c) by initial-vacancy site (see directionalSigmas) and
+	// gives panels (b) and (c) separate keys.
+	directional bool
 }
 
 // runPanel renders the composite figure: panel (a) SIP sticks (grouped by
@@ -1120,6 +1131,17 @@ func runPanel(p panelParams) error {
 	}
 	if len(dipSpec.Lines) == 0 {
 		return fmt.Errorf("%s contains no lines", p.dip)
+	}
+	if p.directional {
+		if p.refSIP != "" || p.refDIP != "" {
+			return fmt.Errorf("-directional and -ref-sip/-ref-dip both redefine panel (c); use one")
+		}
+		if err := checkHoleSites(sipSpec, 1, p.sip); err != nil {
+			return err
+		}
+		if err := checkHoleSites(dipSpec, 2, p.dip); err != nil {
+			return err
+		}
 	}
 
 	// Shared (a)/(b) window.
@@ -1182,8 +1204,29 @@ func runPanel(p panelParams) error {
 	// Panel (a)'s groups are unrelated to the decay channels, so they take the generated
 	// colours past the curated palette to avoid implying a shared meaning with (b)/(c),
 	// unless a group asked for a custom colour via -sip-group. It keeps its own legend.
+	//
+	// A hole-resolved SIP (adcgo -holes) left ungrouped is split by vacancy site: the
+	// sites are shades of that one hue, and the legend is drawn here (drawCornerLegend)
+	// so its labels are typeset like the keys'.
+	var aHoleColors map[string]color.Color
+	if !p.panelSym && len(sipSpecs) == 0 {
+		aHoleColors = sipHoleColors(sipSpec, aOrder)
+	}
+	aColors := sipColors
+	var aNoSticks map[string]bool
+	aLegend := aOrder
+	if aHoleColors != nil {
+		aColors = aHoleColors
+		aNoSticks = map[string]bool{unresolvedChannel: true}
+		aLegend = nil
+		for _, ch := range aOrder {
+			if !aNoSticks[ch] {
+				aLegend = append(aLegend, ch)
+			}
+		}
+	}
 	pa, err := buildStickPanel(aLines, aOrder, abGrid,
-		ees.SigmaFromFWHM(fwhmSIP), false, 1, p.overlay, p.stickHeight, p.absolute, len(activePalette), true, sipColors)
+		ees.SigmaFromFWHM(fwhmSIP), false, 1, p.overlay, p.stickHeight, p.absolute, len(activePalette), aHoleColors == nil, aColors, aNoSticks)
 	if err != nil {
 		return err
 	}
@@ -1193,9 +1236,34 @@ func runPanel(p panelParams) error {
 
 	// Panel (b): DIP sticks with the decay-channel colouring. Its legend is drawn once
 	// as a shared key in the gap above (c), so this panel adds none itself.
+	//
+	// With both spectra hole-resolved (adcgo -holes) no initial site is assumed: each
+	// DIP stick is divided among the decay mechanisms by where the vacancies that feed
+	// it sit (mechanismSticks), and panel (c) uses the same model (decaySigmas). What
+	// cannot be assigned counts in the envelope but draws no sticks.
+	cp := eesCurveParams{
+		fwhm: p.fwhm, fwhmSIP: p.fwhmSIP, fwhmDIP: p.fwhmDIP, fwhmEES: p.fwhmEES,
+		finChannels: p.finChannels, points: p.points, pad: p.pad,
+		xRange: p.xRangeC, spinWeight: p.spinWeight,
+	}
+	holeMode := checkHoleSites(sipSpec, 1, p.sip) == nil && checkHoleSites(dipSpec, 2, p.dip) == nil
+	bLines := dipSpec.Lines
 	bOrder := channelOrder(*dipSpec)
-	if p.dipFamily {
-		var bLines []specLine
+	var bNoSticks map[string]bool
+	switch {
+	case holeMode:
+		st, err := newEESSetup(sipSpec, dipSpec, cp)
+		if err != nil {
+			return err
+		}
+		sites, _, _ := holeSites(sipSpec, dipSpec)
+		bLines, bOrder = mechanismSticks(dipSpec.Lines, sites, newVacancyFeed(sipSpec, sites, st))
+		bNoSticks = map[string]bool{unresolvedChannel: true}
+		cp.decay = splitMechanism
+		if p.directional {
+			cp.decay = splitDirectional
+		}
+	case p.dipFamily:
 		bLines, bOrder = familyChannels(dipSpec.Lines)
 		// Panel (c) and the shared key read their channels from this spectrum, so the
 		// single relabelling keeps (b), (c) and the key consistent.
@@ -1205,9 +1273,25 @@ func runPanel(p panelParams) error {
 	// canonical hue (Meitner-Auger=orange, ICD=blue, ETMD=green) and a family's subchannels are
 	// distinct shades of it, so a channel keeps the same colour across panels even when
 	// (c) draws only a -fin-channels subset.
-	dipColors := dipChannelColors(bOrder)
-	pb, err := buildStickPanel(dipSpec.Lines, bOrder, abGrid,
-		ees.SigmaFromFWHM(fwhmDIP), p.spinWeight, dipRatio, p.overlay, p.stickHeight, p.absolute, 0, false, dipColors)
+	//
+	// A hole-resolved DIP (adcgo -holes) drawn against a SIP that is not hole-resolved
+	// cannot be split by mechanism and keeps its final-state hole classes; they take the
+	// hue of the mechanism they are the final states of (holeClassFamily).
+	dipFam := channelFamily
+	if f := holeClassFamily(dipSpec); f != nil && !p.dipFamily && !holeMode {
+		dipFam = f
+	}
+	// bKey is panel (b)'s part of the key: its channels, less what draws no sticks.
+	var bKey []string
+	for _, ch := range bOrder {
+		if !bNoSticks[ch] {
+			bKey = append(bKey, ch)
+		}
+	}
+	dipColors := channelColorsBy(bKey, dipFam)
+	dipColors[unresolvedChannel] = unresolvedColor()
+	pb, err := buildStickPanel(bLines, bOrder, abGrid,
+		ees.SigmaFromFWHM(fwhmDIP), p.spinWeight, dipRatio, p.overlay, p.stickHeight, p.absolute, 0, false, dipColors, bNoSticks)
 	if err != nil {
 		return err
 	}
@@ -1231,11 +1315,8 @@ func runPanel(p panelParams) error {
 		fmt.Fprintf(os.Stderr, "plotspec: panel (c) forcing absolute intensities, "+
 			"required to put the system and its reference on one scale\n")
 	}
-	res, err := eesElectronCurve(sipSpec, dipSpec, eesCurveParams{
-		fwhm: p.fwhm, fwhmSIP: p.fwhmSIP, fwhmDIP: p.fwhmDIP, fwhmEES: p.fwhmEES,
-		finChannels: p.finChannels, points: p.points, pad: p.pad,
-		xRange: p.xRangeC, absolute: cAbsolute, spinWeight: p.spinWeight,
-	})
+	cp.absolute = cAbsolute
+	res, err := eesElectronCurve(sipSpec, dipSpec, cp)
 	if err != nil {
 		return err
 	}
@@ -1249,6 +1330,14 @@ func runPanel(p panelParams) error {
 	// Dash patterns for the shared key: the decomposition's own, or the ones given to
 	// coincident per-channel curves below.
 	var cDashes map[string][]vg.Length
+	// Panel (c)'s curves share panel (b)'s colours while they are the same channels:
+	// the mechanisms, each in its hue. Directional curves split every mechanism by
+	// direction, one shade of its hue each.
+	cLineColors := dipColors
+	if p.directional {
+		cLineColors = dipChannelColors(res.order)
+		cLineColors[unresolvedChannel] = unresolvedColor()
+	}
 	if !decompose {
 		cDashes = coincidentDashes(res.order, res.sigmas)
 		for _, ch := range res.order {
@@ -1256,7 +1345,7 @@ func runPanel(p panelParams) error {
 			if err != nil {
 				return err
 			}
-			cline.Color = dipColors[ch]
+			cline.Color = cLineColors[ch]
 			cline.Width = vg.Points(1.5)
 			cline.Dashes = cDashes[ch]
 			pc.Add(cline)
@@ -1283,17 +1372,41 @@ func runPanel(p panelParams) error {
 	height := rect.Max.Y - rect.Min.Y
 	// Panel (c) stops sharing panel (b)'s channels once it decomposes, so its own
 	// curves are appended to the same key rather than given a legend box of their own.
-	keyOrder := bOrder
+	keyOrder := bKey
 	if len(cOrder) > 0 {
-		keyOrder = append(append([]string{}, bOrder...), cOrder...)
+		keyOrder = append(append([]string{}, bKey...), cOrder...)
+	} else if holeMode && !p.directional {
+		// The shared key also names what only panel (c) draws: the unresolved share.
+		keyOrder = append([]string{}, bKey...)
+		for _, ch := range res.order {
+			if _, ok := dipColors[ch]; !ok || bNoSticks[ch] {
+				keyOrder = append(keyOrder, ch)
+			}
+		}
 	}
 	// Vertical gap between the (a)/(b) block and (c), which holds the shared key: 6%
 	// of the figure, or as many key rows as the channels need plus one line of
 	// padding, whichever is taller. A fixed gap clipped the key once both decay
 	// directions doubled the channel count.
-	keyRows, keyLine := channelKeyRows(rect.Max.X-rect.Min.X, keyOrder)
-	gap := max(0.06*height, keyLine*vg.Length(len(keyRows)+1))
-	cTop := rect.Min.Y + 0.34*height
+	// -directional gives (b) and (c) a key each, tagged with its panel, the (c) one in
+	// a strip below panel (c); otherwise one untagged key is shared.
+	keyWidth := rect.Max.X - rect.Min.X
+	bKeyFam := func(ch string) string {
+		if f := dipFam(ch); f != ch {
+			return f
+		}
+		return keyFamily(ch)
+	}
+	var bTag, cTag string
+	if p.directional {
+		bTag, cTag = "(b)", "(c)"
+	}
+	gap := max(0.06*height, layoutKey(keyWidth, bTag, keyOrder, bKeyFam).keyHeight())
+	var cKeyH vg.Length
+	if p.directional {
+		cKeyH = layoutKey(keyWidth, cTag, res.order, keyFamily).keyHeight()
+	}
+	cTop := rect.Min.Y + cKeyH + 0.34*height
 
 	// Top region: panels (a) and (b), aligned and abutting (PadY 0).
 	abCanvas := draw.Canvas{Canvas: dc.Canvas, Rectangle: vg.Rectangle{
@@ -1304,6 +1417,9 @@ func runPanel(p panelParams) error {
 	canvases := plot.Align([][]*plot.Plot{{pa}, {pb}}, tiles, abCanvas)
 	pa.Draw(canvases[0][0])
 	pb.Draw(canvases[1][0])
+	if aHoleColors != nil {
+		drawCornerLegend(canvases[0][0], aLegend, func(ch string) color.Color { return aHoleColors[ch] })
+	}
 
 	// Shared (b)/(c) key in the gap between the two blocks: one entry per DIP
 	// channel in the colour both panels use.
@@ -1311,16 +1427,26 @@ func runPanel(p panelParams) error {
 		Min: vg.Point{X: rect.Min.X, Y: cTop},
 		Max: vg.Point{X: rect.Max.X, Y: cTop + gap},
 	}}
-	drawChannelKey(keyCanvas, keyOrder, func(ch string) color.Color {
-		if c, ok := cColors[ch]; ok {
-			return c
-		}
-		return dipColors[ch]
-	}, func(ch string) []vg.Length { return cDashes[ch] })
+	if p.directional {
+		drawChannelKey(keyCanvas, bTag, bKey, bKeyFam, func(ch string) color.Color { return dipColors[ch] }, nil)
+		drawChannelKey(draw.Canvas{Canvas: dc.Canvas, Rectangle: vg.Rectangle{
+			Min: vg.Point{X: rect.Min.X, Y: rect.Min.Y},
+			Max: vg.Point{X: rect.Max.X, Y: rect.Min.Y + cKeyH},
+		}}, cTag, res.order, keyFamily, func(ch string) color.Color { return cLineColors[ch] },
+			func(ch string) []vg.Length { return cDashes[ch] })
+	} else {
+		drawChannelKey(keyCanvas, "", keyOrder, bKeyFam, func(ch string) color.Color {
+			if c, ok := cColors[ch]; ok {
+				return c
+			}
+			return dipColors[ch]
+		}, func(ch string) []vg.Length { return cDashes[ch] })
+	}
 
-	// Bottom region: panel (c), narrower and horizontally inset.
+	// Bottom region: panel (c), narrower and horizontally inset, above its own key
+	// when it has one.
 	cCanvas := draw.Canvas{Canvas: dc.Canvas, Rectangle: vg.Rectangle{
-		Min: vg.Point{X: rect.Min.X, Y: rect.Min.Y},
+		Min: vg.Point{X: rect.Min.X, Y: rect.Min.Y + cKeyH},
 		Max: vg.Point{X: rect.Max.X, Y: cTop},
 	}}
 	pc.Draw(cCanvas)
@@ -1536,10 +1662,11 @@ func addPanelDecomposition(pc *plot.Plot, res eesResult, p panelParams, bOrder [
 // panel (a)'s symmetry groups) can skip past the curated palette slots into the
 // generated colours. customColors overrides the palette colour for any channel
 // present in it (e.g. -sip-group's #RRGGBB). legend controls whether this panel
-// draws its own legend (panels (b)/(c) share one key instead).
+// draws its own legend (panels (b)/(c) share one key instead). Channels in noSticks
+// count in the envelope but draw no sticks and get no legend entry.
 func buildStickPanel(lines []specLine, order []string, grid []float64, sigma float64,
 	spinWeight bool, ratio float64, overlay bool, stickHeight float64, absolute bool, colorBase int, legend bool,
-	customColors map[string]color.Color) (*plot.Plot, error) {
+	customColors map[string]color.Color, noSticks map[string]bool) (*plot.Plot, error) {
 	p := plot.New()
 	p.Legend.Top = true
 
@@ -1557,7 +1684,13 @@ func buildStickPanel(lines []specLine, order []string, grid []float64, sigma flo
 	if stickHeight <= 0 {
 		stickHeight = 1
 	}
-	sticks := stickHeights(lines, order, spinWeight, ratio)
+	var stickOrder []string
+	for _, ch := range order {
+		if !noSticks[ch] {
+			stickOrder = append(stickOrder, ch)
+		}
+	}
+	sticks := stickHeights(lines, stickOrder, spinWeight, ratio)
 	norm := 1.0
 	if !absolute {
 		// Only the sticks inside the panel's window (the grid's span) set the
@@ -1567,7 +1700,7 @@ func buildStickPanel(lines []specLine, order []string, grid []float64, sigma flo
 		}
 	}
 	stem := newStemPlot(vg.Points(2), grid[0], grid[len(grid)-1])
-	for _, ch := range order {
+	for _, ch := range stickOrder {
 		col := colorOf(ch)
 		for _, pt := range sticks[ch] {
 			stem.sticks = append(stem.sticks, stem3{x: pt.X, y: pt.Y / norm * stickHeight, color: col})
@@ -1606,102 +1739,391 @@ func buildStickPanel(lines []specLine, order []string, grid []float64, sigma flo
 	return p, nil
 }
 
-// drawChannelKey draws the legend shared by panels (b) and (c), centred in canvas
-// c: one colour swatch plus channel label per entry. Entries are packed
-// left-to-right and wrap onto as many centred rows as the canvas width needs, so
-// a many-channel key (e.g. the five decay channels of a two-neighbour system)
-// stays inside a narrow figure instead of running off the edges. colorFor maps
-// each channel to the hue both panels use, so the one key describes both.
-func drawChannelKey(c draw.Canvas, order []string, colorFor func(string) color.Color,
-	dashFor func(string) []vg.Length) {
+// drawChannelKey draws a channel key centred in canvas c: one colour swatch plus
+// channel label per entry, laid out by layoutKey. tag, when set, is drawn left of the
+// first row and says which panel the key belongs to ("(b)"); the key shared by panels
+// (b) and (c) has none. colorFor maps each channel to its hue, dashFor (optional) to
+// the dash pattern of its curve.
+func drawChannelKey(c draw.Canvas, tag string, order []string, family func(string) string,
+	colorFor func(string) color.Color, dashFor func(string) []vg.Length) {
 	if len(order) == 0 {
 		return
 	}
 	sty := keyTextStyle()
-	entryW := func(ch string) vg.Length { return keyThumb + keyTGap + sty.Width(ch) }
-	const egap = keyEGap
-	rows, lh := channelKeyRows(c.Max.X-c.Min.X, order)
+	lay := layoutKey(c.Max.X-c.Min.X, tag, order, family)
+	tagW := keyTagWidth(tag)
 
-	// Stack the rows, vertically centred in the key canvas.
-	top := (c.Min.Y+c.Max.Y)/2 + lh*vg.Length(len(rows)-1)/2
-	for r, rw := range rows {
-		var total vg.Length
-		for i, ch := range rw {
-			total += entryW(ch)
-			if i != 0 {
-				total += egap
-			}
-		}
-		y := top - lh*vg.Length(r)
-		x := c.Min.X + (c.Max.X-c.Min.X-total)/2
-		for _, ch := range rw {
+	// Rows stacked and vertically centred in the key canvas.
+	top := (c.Min.Y+c.Max.Y)/2 + lay.lh*vg.Length(len(lay.rows)-1)/2
+	left := c.Min.X + (c.Max.X-c.Min.X-lay.width)/2
+	if tag != "" {
+		c.FillText(sty, vg.Point{X: left, Y: top}, tag)
+	}
+	for r, rw := range lay.rows {
+		y := top - lay.lh*vg.Length(r)
+		x := left + tagW
+		for k, ch := range rw {
 			ls := draw.LineStyle{Color: colorFor(ch), Width: vg.Points(2)}
 			if dashFor != nil {
 				ls.Dashes = dashFor(ch)
 			}
 			c.StrokeLine2(ls, x, y, x+keyThumb, y)
-			x += keyThumb + keyTGap
-			c.FillText(sty, vg.Point{X: x, Y: y}, ch)
-			x += sty.Width(ch) + egap
+			drawLabel(c, sty, vg.Point{X: x + keyThumb + keyTGap, Y: y}, ch)
+			if lay.colW != nil {
+				x += lay.colW[k] + keyEGap
+			} else {
+				x += keyEntryWidth(sty, ch) + keyEGap
+			}
 		}
 	}
 }
 
-// Shared-key geometry: swatch width, swatch→label spacing, entry→entry spacing.
+// Key geometry: swatch width, swatch→label spacing, entry→entry spacing.
 const (
 	keyThumb vg.Length = 18
 	keyTGap  vg.Length = 4
 	keyEGap  vg.Length = 16
 )
 
-// keyTextStyle is the label style of the shared channel key.
+// keyTextStyle is the label style of the channel keys.
 func keyTextStyle() text.Style {
 	sty := plot.NewLegend().TextStyle
 	sty.YAlign = text.YCenter
 	return sty
 }
 
-// channelKeyRows packs the key entries into rows no wider than width, and returns
-// them with the line height, so the caller can size the key's canvas before
-// drawing it (drawChannelKey uses the same packing).
-func channelKeyRows(width vg.Length, order []string) ([][]string, vg.Length) {
-	sty := keyTextStyle()
-	lh := sty.Height("Ag") + vg.Points(2) // line height with a little leading
-	entryW := func(ch string) vg.Length { return keyThumb + keyTGap + sty.Width(ch) }
-	const egap = keyEGap
+// keyEntryWidth is the width of one key entry: swatch, gap and label.
+func keyEntryWidth(sty text.Style, ch string) vg.Length {
+	return keyThumb + keyTGap + labelWidth(sty, ch)
+}
 
-	// Greedily pack entries into rows no wider than the canvas (leaving an egap
-	// margin each side). A single entry wider than the canvas gets its own row.
-	avail := width - 2*egap
-	var rows [][]string
-	var row []string
-	var rowW vg.Length
+// keyTagWidth is the room a key's panel tag takes left of its entries, 0 without one.
+func keyTagWidth(tag string) vg.Length {
+	if tag == "" {
+		return 0
+	}
+	return keyTextStyle().Width(tag) + keyEGap
+}
+
+// keyLayout is a key's arrangement: its rows of entries, the column widths when the
+// rows are an aligned grid (nil for a single row of natural widths), the line height
+// and the overall width, tag included.
+type keyLayout struct {
+	rows  [][]string
+	colW  []vg.Length
+	lh    vg.Length
+	width vg.Length
+}
+
+// layoutKey arranges the key entries within width, so the caller can size the key's
+// canvas before drawing it (drawChannelKey uses the same layout).
+//
+// Entries that fit side by side make one row. Otherwise they become a grid of
+// aligned columns in which a family of several starts a new row and ends it: one row
+// per decay mechanism, its subchannels side by side, so the key of a two-site system
+// reads as a table with a column per initial site. Families of one simply fill rows.
+// The grid takes as many columns as fit, a family with more members wrapping onto
+// further rows. An entry alone in its row spans the columns and does not widen them.
+func layoutKey(width vg.Length, tag string, order []string, family func(string) string) keyLayout {
+	sty := keyTextStyle()
+	lay := keyLayout{lh: sty.Height("Ag") + vg.Points(2)} // line height with a little leading
+	tagW := keyTagWidth(tag)
+	avail := width - 2*keyEGap - tagW
+
+	var natural vg.Length
+	for i, ch := range order {
+		natural += keyEntryWidth(sty, ch)
+		if i != 0 {
+			natural += keyEGap
+		}
+	}
+	if natural <= avail || len(order) <= 1 {
+		lay.rows = [][]string{order}
+		lay.width = tagW + natural
+		return lay
+	}
+
+	members := map[string]int{}
 	for _, ch := range order {
-		w := entryW(ch)
-		add := w
-		if len(row) > 0 {
-			add += egap
-		}
-		if len(row) > 0 && rowW+add > avail {
-			rows = append(rows, row)
-			row, rowW = nil, 0
-			add = w
-		}
-		row = append(row, ch)
-		rowW += add
+		members[family(ch)]++
 	}
-	if len(row) > 0 {
+	// A row breaks between two families when either has several members.
+	breaks := func(prev, ch string) bool {
+		fp, fc := family(prev), family(ch)
+		return fp != fc && (members[fp] > 1 || members[fc] > 1)
+	}
+	for ncol := len(order); ncol >= 1; ncol-- {
+		var rows [][]string
+		var row []string
+		for i, ch := range order {
+			if len(row) > 0 && (len(row) == ncol || breaks(order[i-1], ch)) {
+				rows = append(rows, row)
+				row = nil
+			}
+			row = append(row, ch)
+		}
 		rows = append(rows, row)
+
+		var colW []vg.Length
+		var lone vg.Length
+		for _, rw := range rows {
+			if len(rw) == 1 {
+				lone = max(lone, keyEntryWidth(sty, rw[0]))
+				continue
+			}
+			for k, ch := range rw {
+				if k == len(colW) {
+					colW = append(colW, 0)
+				}
+				colW[k] = max(colW[k], keyEntryWidth(sty, ch))
+			}
+		}
+		if colW == nil { // every row holds one entry: a single column
+			colW = []vg.Length{lone}
+		}
+		grid := vg.Length(len(colW)-1) * keyEGap
+		for _, w := range colW {
+			grid += w
+		}
+		if w := max(grid, lone); w <= avail || ncol == 1 {
+			lay.rows, lay.colW, lay.width = rows, colW, tagW+w
+			return lay
+		}
 	}
-	return rows, lh
+	return lay
+}
+
+// keyHeight is the canvas height a key needs: its rows plus one line of padding.
+func (l keyLayout) keyHeight() vg.Length {
+	return l.lh * vg.Length(len(l.rows)+1)
+}
+
+// labelRun is a stretch of a channel label: text on the baseline, a superscript
+// (raised, smaller; its text is the exponent's digits and neg says it has a minus
+// sign), or an arrow.
+type labelRun struct {
+	text  string
+	sup   bool
+	neg   bool
+	arrow bool
+}
+
+// labelRuns splits a channel label into the runs it is typeset as. The labels are
+// plain ASCII in the spectrum files; in a figure "A->B" is drawn with an arrow and a
+// hole count "A^-1" as a true superscript.
+//
+// Neither the arrow nor the superscript minus is drawn as a character. The plot font
+// has no superscript-minus glyph, and the PDF backend writes text in a one-byte
+// encoding that has neither U+2212 nor U+2192: both came out as mojibake in a PDF
+// while a PNG of the same figure looked right. drawLabel strokes them as lines, which
+// every backend renders alike.
+func labelRuns(label string) []labelRun {
+	var runs []labelRun
+	text := func(t string) {
+		if t != "" {
+			runs = append(runs, labelRun{text: t})
+		}
+	}
+	for label != "" {
+		i := strings.IndexAny(label, "^-")
+		if i < 0 {
+			text(label)
+			break
+		}
+		switch {
+		case strings.HasPrefix(label[i:], "->"):
+			text(label[:i])
+			runs = append(runs, labelRun{arrow: true})
+			label = label[i+2:]
+		case label[i] == '^':
+			j := i + 1
+			neg := j < len(label) && label[j] == '-'
+			if neg {
+				j++
+			}
+			k := j
+			for k < len(label) && label[k] >= '0' && label[k] <= '9' {
+				k++
+			}
+			if k == j { // a caret that starts no exponent stays as it is
+				text(label[:i+1])
+				label = label[i+1:]
+				continue
+			}
+			text(label[:i])
+			runs = append(runs, labelRun{text: label[j:k], sup: true, neg: neg})
+			label = label[k:]
+		default: // a plain hyphen
+			text(label[:i+1])
+			label = label[i+1:]
+		}
+	}
+	// Adjacent plain runs (split at a hyphen or a bare caret) are one run again.
+	var out []labelRun
+	for _, r := range runs {
+		if n := len(out); n > 0 && !r.sup && !r.arrow && !out[n-1].sup && !out[n-1].arrow {
+			out[n-1].text += r.text
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+// supStyle is the style of a superscript run next to text in sty.
+func supStyle(sty text.Style) text.Style {
+	sty.Font.Size *= 0.7
+	return sty
+}
+
+// Geometry of the stroked parts of a label, in units of the font size: the
+// superscript minus (length, gap to the digits) and the arrow (length, padding
+// either side, head size).
+const (
+	supMinusLen = 0.30
+	supMinusGap = 0.04
+	arrowLen    = 0.75
+	arrowPad    = 0.12
+	arrowHead   = 0.16
+)
+
+// runWidth is the drawn width of one label run in sty.
+func runWidth(sty text.Style, r labelRun) vg.Length {
+	switch {
+	case r.arrow:
+		return sty.Font.Size * (arrowLen + 2*arrowPad)
+	case r.sup:
+		w := supStyle(sty).Width(r.text)
+		if r.neg {
+			w += sty.Font.Size * (supMinusLen + supMinusGap)
+		}
+		return w
+	}
+	return sty.Width(r.text)
+}
+
+// labelWidth is the drawn width of a channel label (see labelRuns).
+func labelWidth(sty text.Style, label string) vg.Length {
+	var w vg.Length
+	for _, r := range labelRuns(label) {
+		w += runWidth(sty, r)
+	}
+	return w
+}
+
+// drawLabel draws a channel label with its left edge at pt (see labelRuns). sty is
+// vertically centred on pt; superscripts are raised by a third of the font size.
+func drawLabel(c draw.Canvas, sty text.Style, pt vg.Point, label string) {
+	size := sty.Font.Size
+	stroke := draw.LineStyle{Color: sty.Color, Width: size / 20}
+	x := pt.X
+	for _, r := range labelRuns(label) {
+		switch {
+		case r.arrow:
+			// On the math axis, a little below the centre of the text box.
+			y := pt.Y - 0.08*size
+			x0, x1 := x+arrowPad*size, x+(arrowPad+arrowLen)*size
+			h := arrowHead * size
+			c.StrokeLine2(stroke, x0, y, x1, y)
+			c.StrokeLines(stroke, []vg.Point{{X: x1 - h, Y: y + h*0.7}, {X: x1, Y: y}, {X: x1 - h, Y: y - h*0.7}})
+		case r.sup:
+			y := pt.Y + size/3
+			xd := x
+			if r.neg {
+				c.StrokeLine2(stroke, x, y, x+supMinusLen*size, y)
+				xd += (supMinusLen + supMinusGap) * size
+			}
+			c.FillText(supStyle(sty), vg.Point{X: xd, Y: y}, r.text)
+		default:
+			c.FillText(sty, vg.Point{X: x, Y: pt.Y}, r.text)
+		}
+		x += runWidth(sty, r)
+	}
+}
+
+// drawCornerLegend draws a legend in the top-right corner of a panel's canvas, label
+// then swatch as the built-in legend does, but with typeset labels (drawLabel).
+func drawCornerLegend(c draw.Canvas, order []string, colorFor func(string) color.Color) {
+	sty := keyTextStyle()
+	lh := sty.Height("Ag") + vg.Points(2)
+	for i, ch := range order {
+		y := c.Max.Y - lh*(vg.Length(i)+0.5)
+		c.StrokeLine2(draw.LineStyle{Color: colorFor(ch), Width: vg.Points(2)}, c.Max.X-keyThumb, y, c.Max.X, y)
+		drawLabel(c, sty, vg.Point{X: c.Max.X - keyThumb - keyTGap - labelWidth(sty, ch), Y: y}, ch)
+	}
+}
+
+// keyFamily groups key entries into rows: a decay channel by its mechanism, anything
+// else together.
+func keyFamily(ch string) string {
+	switch f := channelFamily(ch); f {
+	case "Meitner-Auger", "ICD", "ETMD":
+		return f
+	}
+	return ""
+}
+
+// holeClassFamily maps the final-state hole classes of a hole-resolved DIP spectrum
+// (adcgo -holes; every line carries its two hole sites) to the decay family whose hue
+// they take: one-site classes A^-2 are the Meitner-Auger final states (orange), two-site
+// classes A^-1 B^-1 the ICD final states (blue). The classes carry no direction, so the
+// ETMD hue appears only where an initial site is known, in panel (c) of -directional.
+// Returns nil when the spectrum is not hole-resolved.
+func holeClassFamily(spec *spectrum) func(string) string {
+	fam := map[string]string{}
+	for _, l := range spec.Lines {
+		if len(l.Sites) != 2 {
+			return nil
+		}
+		if l.Sites[0] == l.Sites[1] {
+			fam[l.Channel] = "Meitner-Auger"
+		} else {
+			fam[l.Channel] = "ICD"
+		}
+	}
+	return func(ch string) string {
+		if f, ok := fam[ch]; ok {
+			return f
+		}
+		return channelFamily(ch)
+	}
+}
+
+// sipHoleColors colours the site channels of a hole-resolved SIP spectrum (adcgo
+// -holes): shades of the one hue panel (a) uses for an ungrouped spectrum, darkest
+// first like the directions of a decay family. The unresolved share gets no colour:
+// panel (a) counts it in the envelope but draws and labels the located sites only.
+// Returns nil when no line carries a hole site.
+func sipHoleColors(spec *spectrum, order []string) map[string]color.Color {
+	resolved := false
+	for _, l := range spec.Lines {
+		if len(l.Sites) == 1 {
+			resolved = true
+		} else if l.Channel != unresolvedChannel {
+			return nil
+		}
+	}
+	if !resolved {
+		return nil
+	}
+	var sites []string
+	for _, ch := range order {
+		if ch != unresolvedChannel {
+			sites = append(sites, ch)
+		}
+	}
+	out := map[string]color.Color{}
+	for k, ch := range sites {
+		out[ch] = shadeColor(palette(len(activePalette)), k, len(sites))
+	}
+	return out
 }
 
 // coincidentDashes gives a dash pattern to every curve that coincides with one drawn
-// before it, so both stay visible. Several decay channels are equal by construction
-// when the spectrum is classified against both initial sites of a two-site system:
-// ICD:A->B and ICD:B->A share the two-site weight, and Meitner-Auger@A and
-// ETMD(2):B->A are both the A one-site weight. Drawn solid, the later curve hides the
-// earlier one exactly and panel (c) appears to be missing a channel. Curves match when
+// before it, so both stay visible. Channels can be equal by symmetry: the two
+// directions of a homodimer whose halves are equivalent, or its Meitner-Auger and
+// ETMD(2) one-site weights. Drawn solid, the later curve hides the earlier one
+// exactly and panel (c) appears to be missing a channel. Curves match when
 // they differ nowhere by more than 1e-9 of the larger curve's peak; the k-th repeat of
 // a curve takes the k-th pattern, cycling if there are more repeats than patterns.
 func coincidentDashes(order []string, curves map[string][]float64) map[string][]vg.Length {
@@ -2111,7 +2533,21 @@ type eesCurveParams struct {
 	pad                             float64
 	xRange                          string
 	absolute, spinWeight            bool
+	// decay selects what the curves are when both spectra are hole-resolved (adcgo
+	// -holes): splitDirectional gives one per decay channel and direction,
+	// splitMechanism one per mechanism summed over directions (decaySigmas). The
+	// default, splitChannels, is one curve per DIP channel as the spectrum labels them.
+	decay decayMode
 }
+
+// decayMode is how the electron spectrum of hole-resolved spectra is split.
+type decayMode int
+
+const (
+	splitChannels decayMode = iota
+	splitMechanism
+	splitDirectional
+)
 
 // eesResult is the output of eesElectronCurve: the electron kinetic-energy grid,
 // one (optionally normalised) partial-intensity curve per decay channel (sigmas,
@@ -2125,15 +2561,24 @@ type eesResult struct {
 	fwhmSIP, fwhmDIP float64
 }
 
-// eesElectronCurve computes the electron-emission spectrum σ(ε)=∫ S_in(E) S_fin(E−ε)/N(E) dE
-// from a SIP and DIP spectrum. It is the shared numeric core of -mode ees and the
-// panel mode's panel (c). See runEES for the physics commentary.
-func eesElectronCurve(sipSpec, dipSpec *spectrum, p eesCurveParams) (eesResult, error) {
-	var res eesResult
-	if len(sipSpec.Lines) == 0 || len(dipSpec.Lines) == 0 {
-		return res, fmt.Errorf("electron-emission spectrum needs non-empty SIP and DIP spectra")
-	}
+// eesSetup is what every use of the electron-spectrum model shares: the energy grid,
+// the lines and envelope options of both spectra, the total DIP envelope whose
+// running integral is N(E), and the double-ionization onset.
+type eesSetup struct {
+	grid               []float64
+	sipLines, dipLines []ees.Line
+	sipOpt, dipOpt     ees.EnvelopeOptions
+	sFinTot            []float64
+	dipThreshold       float64
+	fwhmSIP, fwhmDIP   float64
+}
 
+// newEESSetup resolves the widths and builds the grid and envelopes of the model.
+func newEESSetup(sipSpec, dipSpec *spectrum, p eesCurveParams) (eesSetup, error) {
+	var st eesSetup
+	if len(sipSpec.Lines) == 0 || len(dipSpec.Lines) == 0 {
+		return st, fmt.Errorf("electron-emission spectrum needs non-empty SIP and DIP spectra")
+	}
 	fwhmSIP, fwhmDIP := p.fwhmSIP, p.fwhmDIP
 	if fwhmSIP <= 0 {
 		fwhmSIP = p.fwhm
@@ -2148,7 +2593,7 @@ func eesElectronCurve(sipSpec, dipSpec *spectrum, p eesCurveParams) (eesResult, 
 		fwhmSIP, fwhmDIP = p.fwhmEES, p.fwhmEES
 	}
 	if fwhmSIP <= 0 || fwhmDIP <= 0 {
-		return res, fmt.Errorf("fwhm must be > 0")
+		return st, fmt.Errorf("fwhm must be > 0")
 	}
 
 	sipLines := toEESLines(sipSpec.Lines)
@@ -2170,9 +2615,35 @@ func eesElectronCurve(sipSpec, dipSpec *spectrum, p eesCurveParams) (eesResult, 
 		ratio = 1
 	}
 
-	sIn := ees.Envelope(sipLines, grid, ees.EnvelopeOptions{Sigma: ees.SigmaFromFWHM(fwhmSIP)})
-	dipOpt := ees.EnvelopeOptions{Sigma: ees.SigmaFromFWHM(fwhmDIP), SpinWeight: p.spinWeight, Ratio: ratio}
-	sFinTot := ees.Envelope(dipLines, grid, dipOpt)
+	st.grid, st.sipLines, st.dipLines = grid, sipLines, dipLines
+	st.fwhmSIP, st.fwhmDIP = fwhmSIP, fwhmDIP
+	st.sipOpt = ees.EnvelopeOptions{Sigma: ees.SigmaFromFWHM(fwhmSIP)}
+	st.dipOpt = ees.EnvelopeOptions{Sigma: ees.SigmaFromFWHM(fwhmDIP), SpinWeight: p.spinWeight, Ratio: ratio}
+	st.sFinTot = ees.Envelope(dipLines, grid, st.dipOpt)
+	// Double-ionization onset: the lowest final-state energy. Only intermediate
+	// SIP states above this can decay by electron emission (open dicationic channel);
+	// lower-lying outer-valence ionizations have none and must not contribute.
+	st.dipThreshold = minEnergy(dipLines)
+	return st, nil
+}
+
+// eesElectronCurve computes the electron-emission spectrum σ(ε)=∫ S_in(E) S_fin(E−ε)/N(E) dE
+// from a SIP and DIP spectrum. It is the shared numeric core of -mode ees and the
+// panel mode's panel (c). See runEES for the physics commentary.
+func eesElectronCurve(sipSpec, dipSpec *spectrum, p eesCurveParams) (eesResult, error) {
+	var res eesResult
+	if len(sipSpec.Lines) == 0 || len(dipSpec.Lines) == 0 {
+		return res, fmt.Errorf("electron-emission spectrum needs non-empty SIP and DIP spectra")
+	}
+
+	st, err := newEESSetup(sipSpec, dipSpec, p)
+	if err != nil {
+		return res, err
+	}
+	sipLines, dipLines, grid := st.sipLines, st.dipLines, st.grid
+	dipOpt, sFinTot := st.dipOpt, st.sFinTot
+	fwhmSIP, fwhmDIP := st.fwhmSIP, st.fwhmDIP
+	sIn := ees.Envelope(sipLines, grid, st.sipOpt)
 
 	// Final decay channels to split the electron spectrum into, one curve each
 	// (canonical DIP order). -fin-channels restricts which channels are drawn
@@ -2187,14 +2658,11 @@ func eesElectronCurve(sipSpec, dipSpec *spectrum, p eesCurveParams) (eesResult, 
 		}
 		order = kept
 	}
-	if len(order) == 0 {
+	if len(order) == 0 && p.decay == splitChannels {
 		return res, fmt.Errorf("no DIP channels to plot (check -fin-channels)")
 	}
 
-	// Double-ionization onset: the lowest final-state energy. Only intermediate
-	// SIP states above this can decay by electron emission (open dicationic channel);
-	// lower-lying outer-valence ionizations have none and must not contribute.
-	dipThreshold := minEnergy(dipLines)
+	dipThreshold := st.dipThreshold
 
 	// Electron kinetic-energy grid: 0 .. (max E_in − min E_fin), or -xrange.
 	eLo, eHi := 0.0, maxEnergy(sipLines)-minEnergy(dipLines)
@@ -2215,11 +2683,29 @@ func eesElectronCurve(sipSpec, dipSpec *spectrum, p eesCurveParams) (eesResult, 
 	// keeps its correct branching weight (the -fin-channels computation, run once
 	// per channel).
 	sigmas := make(map[string][]float64, len(order))
-	for _, ch := range order {
-		numOpt := dipOpt
-		numOpt.Channels = map[string]bool{ch: true}
-		sFinNum := ees.Envelope(dipLines, grid, numOpt)
-		sigmas[ch] = ees.ElectronSpectrum(grid, sIn, sFinNum, sFinTot, eGrid, dipThreshold)
+	if p.decay != splitChannels {
+		sigmas, order = decaySigmas(sipSpec, dipSpec, st, eGrid, p.decay == splitDirectional)
+		if sel := matchDecay(p.finChannels, order); sel != nil {
+			var kept []string
+			for _, ch := range order {
+				if sel[ch] {
+					kept = append(kept, ch)
+				} else {
+					delete(sigmas, ch)
+				}
+			}
+			order = kept
+		}
+		if len(order) == 0 {
+			return res, fmt.Errorf("no decay channels to plot (check -fin-channels)")
+		}
+	} else {
+		for _, ch := range order {
+			numOpt := dipOpt
+			numOpt.Channels = map[string]bool{ch: true}
+			sFinNum := ees.Envelope(dipLines, grid, numOpt)
+			sigmas[ch] = ees.ElectronSpectrum(grid, sIn, sFinNum, sFinTot, eGrid, dipThreshold)
+		}
 	}
 
 	// Relative normalisation shares one divisor across channels (tallest peak of
@@ -2246,6 +2732,409 @@ func eesElectronCurve(sipSpec, dipSpec *spectrum, p eesCurveParams) (eesResult, 
 }
 
 // toEESLines converts the decoded JSON lines into the spectrum package's Line type.
+// unresolvedChannel is adcgo's label for the share of a SIP state whose hole site the
+// listed overlaps do not locate (spectrum.UnresolvedChannel); its lines carry no sites.
+const unresolvedChannel = "vacancy site unresolved"
+
+// unresolvedColor is the hue of the unresolved share: not a decay channel, so none of
+// the three decay hues, and not the grey of the panels' broadened envelopes either.
+func unresolvedColor() color.Color { return palette(3) }
+
+// checkHoleSites reports whether spec is hole-resolved as -directional needs: every DIP
+// line carries its two hole sites (n = 2); every SIP line carries its one hole site
+// (n = 1) or none for the unresolved share, and at least one carries a site.
+func checkHoleSites(spec *spectrum, n int, path string) error {
+	located := false
+	for _, l := range spec.Lines {
+		if n == 1 && len(l.Sites) == 0 && l.Channel == unresolvedChannel {
+			continue
+		}
+		located = true
+		if len(l.Sites) != n {
+			kind := "-sip"
+			if n == 2 {
+				kind = "-dip"
+			}
+			return fmt.Errorf("-directional: %s is not hole-resolved (a line carries %d hole sites, want %d); "+
+				"write it with `adcgo -convert FILE %s -holes -mo SIDECAR -group ...`", path, len(l.Sites), n, kind)
+		}
+	}
+	if !located {
+		return fmt.Errorf("-directional: no line of %s locates its hole on a site", path)
+	}
+	return nil
+}
+
+// decayChannel names the decay of an initial vacancy on site x into a final state with
+// holes on a and b, the labels adcgo's classifier uses for a known initial site:
+//
+//	a == b == x          Meitner-Auger@x   both final holes on the vacancy's site
+//	x in {a, b}, a != b  ICD:x->y          one stays on x, one on the other site y
+//	a == b != x          ETMD(2):x->a      both on one other site
+//	x not in {a, b}      ETMD(3)@x         on two other sites
+func decayChannel(x, a, b string) string {
+	switch {
+	case a == b && a == x:
+		return "Meitner-Auger@" + x
+	case a == b:
+		return "ETMD(2):" + x + "->" + a
+	case a == x:
+		return "ICD:" + x + "->" + b
+	case b == x:
+		return "ICD:" + x + "->" + a
+	default:
+		return "ETMD(3)@" + x
+	}
+}
+
+// mechanismOrder is the canonical order of the decay mechanisms.
+var mechanismOrder = []string{"Meitner-Auger", "ICD", "ETMD(2)", "ETMD(3)"}
+
+// decayMechanism is decayChannel without the direction: the mechanism by which a
+// vacancy on x decays into a final state with holes on a and b.
+func decayMechanism(x, a, b string) string {
+	switch {
+	case a == b && a == x:
+		return "Meitner-Auger"
+	case a == b:
+		return "ETMD(2)"
+	case a == x || b == x:
+		return "ICD"
+	default:
+		return "ETMD(3)"
+	}
+}
+
+// commonMechanism is the mechanism by which a vacancy on ANY of sites decays into holes
+// on a and b, or "" when it depends on the site. In a two-site system a two-site final
+// state is ICD wherever the vacancy was; a one-site final state never has one answer.
+func commonMechanism(sites []string, a, b string) string {
+	mech := ""
+	for i, x := range sites {
+		m := decayMechanism(x, a, b)
+		if i > 0 && m != mech {
+			return ""
+		}
+		mech = m
+	}
+	return mech
+}
+
+// holeSites lists the sites of a pair of hole-resolved spectra and the two hole sites
+// of every DIP class. Sites are ordered as the DIP's one-site classes first appear (its
+// canonical order), then any site only a two-site class or the SIP names.
+func holeSites(sipSpec, dipSpec *spectrum) (sites []string, classSites map[string][2]string, classes []string) {
+	classSites = map[string][2]string{}
+	seen := map[string]bool{}
+	addSite := func(s string) {
+		if !seen[s] {
+			seen[s] = true
+			sites = append(sites, s)
+		}
+	}
+	for _, l := range dipSpec.Lines {
+		if _, ok := classSites[l.Channel]; !ok {
+			classSites[l.Channel] = [2]string{l.Sites[0], l.Sites[1]}
+		}
+	}
+	classes = channelOrder(*dipSpec)
+	for _, f := range classes {
+		if s := classSites[f]; s[0] == s[1] {
+			addSite(s[0])
+		}
+	}
+	for _, f := range classes {
+		addSite(classSites[f][0])
+		addSite(classSites[f][1])
+	}
+	for _, l := range sipSpec.Lines {
+		if len(l.Sites) == 1 {
+			addSite(l.Sites[0])
+		}
+	}
+	return sites, classSites, classes
+}
+
+// sipSiteLines returns the SIP lines whose hole is on site x, or, for x == "", the
+// unresolved lines that carry no site.
+func sipSiteLines(sipSpec *spectrum, x string) []specLine {
+	var out []specLine
+	for _, l := range sipSpec.Lines {
+		if (x == "" && len(l.Sites) == 0) || (x != "" && len(l.Sites) == 1 && l.Sites[0] == x) {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// decaySigmas splits the electron spectrum by initial-vacancy site x as well as by
+// final-state hole class f:
+//
+//	sigma_{x,f}(eps) = ∫ dE  S_in^x(E) · S_f(E - eps) / N(E),
+//
+// where S_in^x is the envelope of the SIP sticks' share with the hole on x (adcgo -holes
+// splits each state's pole strength over sites by a Mulliken analysis of its hole), S_f the
+// DIP envelope of class f (A^-2 or A^-1 B^-1), and N(E) the cumulative TOTAL DIP envelope as
+// in the undirected spectrum. Because the shares of a state sum to its pole strength, the
+// curves sum to the undirected total.
+//
+// The pair (x, f) names the curve it adds to. directional keeps the direction
+// (decayChannel: Meitner-Auger@A, ICD:A->B, ETMD(2):A->B, ETMD(3)@A); otherwise the
+// directions of a mechanism are summed (decayMechanism: Meitner-Auger, ICD, ETMD(2),
+// ETMD(3)).
+//
+// The direction is therefore the initial state's: where its vacancy actually sits. What
+// the envelope model does not contain is any preference of a vacancy on x for final states
+// that involve x; the final-state classes enter with their densities alone, as they do in
+// the undirected spectrum.
+//
+// The SIP share adcgo could not locate (unresolvedChannel, no sites) is never given a
+// direction: with directional it is one more curve, decaying into every final class.
+// Summed over directions, its decay into a class whose mechanism does not depend on the
+// site (commonMechanism: a two-site class of a two-site system is ICD either way) is that
+// mechanism's; only the rest stays unresolved.
+func decaySigmas(sipSpec, dipSpec *spectrum, st eesSetup, eGrid []float64, directional bool) (map[string][]float64, []string) {
+	sites, classSites, classes := holeSites(sipSpec, dipSpec)
+
+	finNum := make(map[string][]float64, len(classes))
+	for _, f := range classes {
+		opt := st.dipOpt
+		opt.Channels = map[string]bool{f: true}
+		finNum[f] = ees.Envelope(st.dipLines, st.grid, opt)
+	}
+
+	sigmas := map[string][]float64{}
+	add := func(x string, name func(a, b string) string) {
+		inLines := sipSiteLines(sipSpec, x)
+		if len(inLines) == 0 {
+			return
+		}
+		sIn := ees.Envelope(toEESLines(inLines), st.grid, st.sipOpt)
+		for _, f := range classes {
+			cs := classSites[f]
+			sig := ees.ElectronSpectrum(st.grid, sIn, finNum[f], st.sFinTot, eGrid, st.dipThreshold)
+			n := name(cs[0], cs[1])
+			if acc, ok := sigmas[n]; ok {
+				for i := range acc {
+					acc[i] += sig[i]
+				}
+			} else {
+				sigmas[n] = sig
+			}
+		}
+	}
+	add("", func(a, b string) string {
+		if !directional {
+			if m := commonMechanism(sites, a, b); m != "" {
+				return m
+			}
+		}
+		return unresolvedChannel
+	})
+	for _, x := range sites {
+		add(x, func(a, b string) string {
+			if directional {
+				return decayChannel(x, a, b)
+			}
+			return decayMechanism(x, a, b)
+		})
+	}
+
+	var order []string
+	keep := func(name string) {
+		if _, ok := sigmas[name]; ok {
+			order = append(order, name)
+		}
+	}
+	if directional {
+		for _, x := range sites {
+			keep("Meitner-Auger@" + x)
+		}
+		for _, x := range sites {
+			for _, y := range sites {
+				if y != x {
+					keep("ICD:" + x + "->" + y)
+				}
+			}
+		}
+		for _, x := range sites {
+			for _, y := range sites {
+				if y != x {
+					keep("ETMD(2):" + x + "->" + y)
+				}
+			}
+		}
+		for _, x := range sites {
+			keep("ETMD(3)@" + x)
+		}
+	} else {
+		for _, m := range mechanismOrder {
+			keep(m)
+		}
+	}
+	keep(unresolvedChannel)
+	return sigmas, order
+}
+
+// vacancyFeed tabulates, for every site x, how strongly vacancies on x feed a final
+// state at energy E_f through the electron-spectrum model:
+//
+//	P_x(E_f) = ∫ dE  S_in^x(E) · Φ((E - E_f)/σ) / N(E),
+//
+// which is sigma_{x,f}(eps) of decaySigmas for a single final state of unit weight,
+// integrated over every electron energy eps >= 0 (Φ is the cumulative Gaussian of the
+// DIP broadening σ; N(E) and the onset gate are those of ees.ElectronSpectrum). The
+// ratios P_x / Σ P say what fraction of the decays into that state start with the
+// vacancy on x. unres is the same for the SIP share whose site is unresolved. full is
+// Σ P for a final state below every initial one (Φ = 1), the scale against which a
+// state's feed is judged to be nothing but a Gaussian tail.
+type vacancyFeed struct {
+	grid   []float64
+	sites  []string
+	bySite map[string][]float64
+	unres  []float64
+	full   float64
+}
+
+func newVacancyFeed(sipSpec *spectrum, sites []string, st eesSetup) vacancyFeed {
+	grid := st.grid
+	n := len(grid)
+	dE := grid[1] - grid[0]
+	// The integrand's E-dependent factor, S_in(E)·dE/N(E), zero where the model is gated.
+	open := make([]float64, n)
+	run := 0.0
+	for k := range grid {
+		run += st.sFinTot[k] * dE
+		if run > 1e-300 && (st.dipThreshold <= 0 || grid[k] >= st.dipThreshold) {
+			open[k] = dE / run
+		}
+	}
+	sigma := st.dipOpt.Sigma
+	var full float64
+	table := func(lines []specLine) []float64 {
+		if len(lines) == 0 {
+			return nil
+		}
+		sIn := ees.Envelope(toEESLines(lines), grid, st.sipOpt)
+		for k := range grid {
+			full += sIn[k] * open[k]
+		}
+		out := make([]float64, n)
+		for m := range grid {
+			var acc float64
+			for k := range grid {
+				if w := sIn[k] * open[k]; w != 0 {
+					acc += w * 0.5 * math.Erfc((grid[m]-grid[k])/(sigma*math.Sqrt2))
+				}
+			}
+			out[m] = acc
+		}
+		return out
+	}
+	f := vacancyFeed{grid: grid, sites: sites, bySite: map[string][]float64{}, unres: table(sipSiteLines(sipSpec, ""))}
+	for _, x := range sites {
+		f.bySite[x] = table(sipSiteLines(sipSpec, x))
+	}
+	f.full = full
+	return f
+}
+
+// at linearly interpolates a feed table at energy e (0 outside the grid or for a nil
+// table).
+func (f vacancyFeed) at(tab []float64, e float64) float64 {
+	if tab == nil {
+		return 0
+	}
+	n := len(f.grid)
+	pos := (e - f.grid[0]) / (f.grid[1] - f.grid[0])
+	if pos < 0 || pos > float64(n-1) {
+		return 0
+	}
+	i := int(pos)
+	if i >= n-1 {
+		return tab[n-1]
+	}
+	frac := pos - float64(i)
+	return tab[i]*(1-frac) + tab[i+1]*frac
+}
+
+// mechanismSticks relabels hole-resolved DIP lines by decay mechanism for panel (b). A
+// final state does not record where the initial vacancy was, so a stick with both holes
+// on A is Meitner-Auger for a vacancy on A and ETMD(2) for one elsewhere. Each stick is
+// therefore divided among the mechanisms in proportion to the vacancies that feed it
+// (vacancyFeed): the part fed from A is Meitner-Auger, the part fed from B ETMD(2).
+// Where the mechanism does not depend on the vacancy's site (commonMechanism) the whole
+// stick is that mechanism's.
+//
+// What cannot be assigned stays unresolvedChannel: the part fed by SIP intensity whose
+// site adcgo could not locate, and a state no SIP intensity lies above. The parts of
+// a stick sum to its intensity, so the panel's envelope is unchanged.
+func mechanismSticks(lines []specLine, sites []string, feed vacancyFeed) ([]specLine, []string) {
+	var out []specLine
+	present := map[string]bool{}
+	emit := func(l specLine, ch string, w float64) {
+		if w <= 0 {
+			return
+		}
+		l.Intensity, l.Channel = w, ch
+		out = append(out, l)
+		present[ch] = true
+	}
+	for _, l := range lines {
+		a, b := l.Sites[0], l.Sites[1]
+		if m := commonMechanism(sites, a, b); m != "" {
+			emit(l, m, l.Intensity)
+			continue
+		}
+		pu := feed.at(feed.unres, l.Energy)
+		total := pu
+		byMech := map[string]float64{}
+		for _, x := range sites {
+			px := feed.at(feed.bySite[x], l.Energy)
+			byMech[decayMechanism(x, a, b)] += px
+			total += px
+		}
+		// Fed by nothing but the far tail of the broadening: no initial state lies
+		// above this one, so no ratio of tails is taken for a mechanism.
+		if total <= 1e-6*feed.full {
+			emit(l, unresolvedChannel, l.Intensity)
+			continue
+		}
+		for _, m := range mechanismOrder {
+			emit(l, m, l.Intensity*byMech[m]/total)
+		}
+		emit(l, unresolvedChannel, l.Intensity*pu/total)
+	}
+	var order []string
+	for _, m := range append(append([]string{}, mechanismOrder...), unresolvedChannel) {
+		if present[m] {
+			order = append(order, m)
+		}
+	}
+	return out, order
+}
+
+// matchDecay selects the decay channels named by a -fin-channels spec (names or prefixes,
+// comma-separated); nil when the spec is empty.
+func matchDecay(spec string, names []string) map[string]bool {
+	spec = strings.TrimSpace(spec)
+	if spec == "" {
+		return nil
+	}
+	sel := map[string]bool{}
+	for _, t := range strings.Split(spec, ",") {
+		if t = strings.TrimSpace(t); t == "" {
+			continue
+		}
+		for _, n := range names {
+			if n == t || strings.HasPrefix(n, t) {
+				sel[n] = true
+			}
+		}
+	}
+	return sel
+}
+
 func toEESLines(lines []specLine) []ees.Line {
 	out := make([]ees.Line, len(lines))
 	for i, l := range lines {

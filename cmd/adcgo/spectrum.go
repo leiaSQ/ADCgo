@@ -16,6 +16,7 @@ import (
 type specConfig struct {
 	enabled     bool
 	bare        bool // emit the bare per-state spectrum (no channel/orbital classification)
+	holes       bool // split states by where their holes sit, assuming no initial site
 	initAtom    string
 	initOrbital string
 	stRatio     float64
@@ -130,7 +131,11 @@ func buildDIPSpectrum(secs []analyze.Sector, md *mo.Data, cfg specConfig) (*spec
 	if err != nil {
 		return nil, err
 	}
-	spec, skipped, err := spectrum.BuildDIP(secs, sites, spectrum.DIPOptions{
+	build := spectrum.BuildDIP
+	if cfg.holes {
+		build = spectrum.BuildDIPHoles
+	}
+	spec, skipped, err := build(secs, sites, spectrum.DIPOptions{
 		InitialAtom:         initAtom,
 		InitialOrbital:      cfg.initOrbital,
 		Classify:            cfg.classify,
@@ -145,6 +150,34 @@ func buildDIPSpectrum(secs []analyze.Sector, md *mo.Data, cfg specConfig) (*spec
 	if skipped > 0 {
 		fmt.Fprintf(os.Stderr, "adcgo: %d state(s) without atom-resolved populations were skipped\n", skipped)
 	}
+	return spec, nil
+}
+
+// buildSIPHolesSpectrum resolves the decay sites against the sidecar's atom names and splits
+// every SIP state by where its hole sits (spectrum.BuildSIPHoles). It reports on stderr how much
+// of the pole strength the listed main-space overlaps located; the rest is emitted as the
+// unresolved channel. A threshold c hides at most nmain*c^2 of a state's pole strength
+// (nmain = occupied orbitals of the sector), which is what a lower one is chosen by.
+func buildSIPHolesSpectrum(secs []analyze.SIPSector, md *mo.Data, cfg specConfig) (*spectrum.Spectrum, error) {
+	if md == nil {
+		return nil, fmt.Errorf("-holes needs the MO sidecar (-mo)")
+	}
+	sites, _, err := resolveSites(cfg, md.AtomNames)
+	if err != nil {
+		return nil, err
+	}
+	spec, cov, err := spectrum.BuildSIPHoles(secs, md, sites, spectrum.SIPOptions{
+		Molecule:   cfg.molecule,
+		Basis:      cfg.basis,
+		PointGroup: cfg.pointGroup,
+	})
+	if err != nil {
+		return nil, err
+	}
+	fmt.Fprintf(os.Stderr, "adcgo: SIP hole analysis of %d states: %.1f%% of the pole strength located on a site, "+
+		"%.1f%% %q (%d states list no overlap at all); a solve with a lower -coeff-thresh locates more "+
+		"(a threshold c hides at most nocc*c^2 of a state's pole strength)\n",
+		cov.States, 100*cov.Located/cov.Total, 100*(1-cov.Located/cov.Total), spectrum.UnresolvedChannel, cov.NoListed)
 	return spec, nil
 }
 
@@ -163,7 +196,9 @@ func resolveSites(cfg specConfig, columns []string) (sites []spectrum.Site, init
 		if sites, err = completeSites(explicit, columns); err != nil {
 			return nil, "", err
 		}
-		initAtom = promptInitial(os.Stderr, in, sites, initAtom)
+		if !cfg.holes { // a hole-resolved spectrum assumes no initial site
+			initAtom = promptInitial(os.Stderr, in, sites, initAtom)
+		}
 		return sites, initAtom, nil
 	}
 	if sites, err = completeSites(cfg.groups, columns); err != nil {
@@ -300,21 +335,20 @@ func promptGrouping(w io.Writer, in *bufio.Scanner, columns []string) []spectrum
 	return sites
 }
 
-// promptInitial asks for the initial ionization site(s), defaulting to def
-// (falling back to the first site if def does not resolve). The answer is one
-// site, a comma list, or "all"; it is returned as typed once
-// spectrum.ResolveInitialSites accepts it, and the builder resolves it again.
+// promptInitial asks which site is the initial ionization site, defaulting to
+// def (falling back to the first site if def is not one of them).
 func promptInitial(w io.Writer, in *bufio.Scanner, sites []spectrum.Site, def string) string {
 	names := make([]string, len(sites))
+	has := make(map[string]bool, len(sites))
 	for i, s := range sites {
 		names[i] = s.Name
+		has[s.Name] = true
 	}
-	if _, err := spectrum.ResolveInitialSites(def, sites); err != nil && len(names) > 0 {
+	if !has[def] && len(names) > 0 {
 		def = names[0]
 	}
 	for {
-		fmt.Fprintf(w, "\nSites: %s\nInitial ionization site(s)? One site, a comma list, or %q for both/every direction [%s]: ",
-			strings.Join(names, ", "), spectrum.AllInitialSites, def)
+		fmt.Fprintf(w, "\nSites: %s\nInitial ionization site? [%s]: ", strings.Join(names, ", "), def)
 		if !in.Scan() {
 			return def
 		}
@@ -322,10 +356,9 @@ func promptInitial(w io.Writer, in *bufio.Scanner, sites []spectrum.Site, def st
 		if ans == "" {
 			return def
 		}
-		_, err := spectrum.ResolveInitialSites(ans, sites)
-		if err == nil {
+		if has[ans] {
 			return ans
 		}
-		fmt.Fprintf(w, "  %v\n", err)
+		fmt.Fprintf(w, "  %q is not a site\n", ans)
 	}
 }

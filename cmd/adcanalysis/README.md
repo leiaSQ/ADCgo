@@ -99,15 +99,6 @@ columns onto these labels — no eigenvector work. That is also why the
 ETMD(2)/ETMD(3) split only becomes meaningful once you have said what a "site"
 is: whether two holes sit on one unit or two depends entirely on the grouping.
 
-### Both directions (`-init-atom A,B` or `all`)
-
-- The populations cannot tell which site held the initial vacancy: the two-site A/B weight is
-  `ICD:A->B` with the vacancy on A and `ICD:B->A` with it on B.
-- `-init-atom A,B` (or `all`) classifies against each listed site and gives each a **1/N share** of
-  every state. Both directions of ICD and ETMD(2) appear; the summed intensity equals a one-site run.
-- Meta records the list: `"initial_ionization": {"atom": "A,B", "atoms": ["A", "B"]}`.
-- One site keeps the single-direction spectrum, unchanged apart from the labels.
-
 ## Sites and `-group`
 
 By default **every population column is its own site**, which for a water
@@ -203,7 +194,7 @@ without the weighting from one JSON.
 | `-basis S` | from `dip.in` | both | basis label for `meta` |
 | `-point-group S` | — | both | point-group label for `meta`, e.g. `C2v` |
 | `-group NAME=a,b` | each column its own site | dip | decay-site grouping, repeatable; `~col` makes a member passive |
-| `-init-atom NAME[,NAME...]\|all` | `O` | dip | initial core-ionized site(s); several give every direction at 1/N each; prompted on a terminal if omitted |
+| `-init-atom NAME` | `O` | dip | initial core-ionized site; prompted on a terminal if omitted |
 | `-init-orbital S` | — | dip | initial orbital label, metadata only |
 | `-min-weight F` | `0` | dip | drop channels with weight `<=` this |
 | `-min-fraction F` | `0` | dip | drop channels below this fraction of a state's total 2h population |
