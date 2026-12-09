@@ -1624,6 +1624,7 @@ func solveFanoSpace(ch *chooser, label string, fam fanoFamily, sp fano.Space, cf
 	}
 	if cfg.profile {
 		reportTiming(label, sp.Size(), sp.MainBlockSize(), res.Timing)
+		reportDavidson(label, res)
 	}
 	return res, mx, nil
 }

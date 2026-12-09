@@ -16,6 +16,12 @@ import (
 
 func buildH2O(t *testing.T, spin dip.Spin) *dip.Matrix {
 	t.Helper()
+	return buildH2OWith(t, spin, backend.Gonum{})
+}
+
+// buildH2OWith is buildH2O with the operator resident on be.
+func buildH2OWith(t *testing.T, spin dip.Spin, be backend.Backend) *dip.Matrix {
+	t.Helper()
 	path := filepath.Join("..", "..", "..", "testdata", "h2o.fcidump")
 	d, err := fcidump.ReadFile(path)
 	if err != nil {
@@ -24,7 +30,7 @@ func buildH2O(t *testing.T, spin dip.Spin) *dip.Matrix {
 	nocc := mp.NOcc(d)
 	eps := mp.OrbitalEnergies(d, nocc)
 	sp := dip.NewSpace(nocc, d.NORB, nil, 0, spin)
-	return dip.New(sp, integrals.New(d, nocc, nil), eps, backend.Gonum{})
+	return dip.New(sp, integrals.New(d, nocc, nil), eps, be)
 }
 
 // denseState is a reference (energy, ps) main-line from the dense path.

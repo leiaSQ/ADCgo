@@ -31,6 +31,7 @@ import (
 	"github.com/leiaSQ/ADCgo/internal/adc/sip"
 	"github.com/leiaSQ/ADCgo/internal/adc/spectrum"
 	"github.com/leiaSQ/goHPC/backend"
+	"github.com/leiaSQ/goHPC/photonic"
 )
 
 // errInterrupted signals that a checkpointing solve stopped early on a SIGUSR1 (walltime
@@ -833,6 +834,36 @@ func reportTiming(label string, n, main int, tm lanczos.Timing) {
 		tm.Back.Seconds(), pct(tm.Back))
 }
 
+// reportDavidson adds the Davidson driver's work counts to the -profile output: outer
+// iterations and the columns the operator was applied to in float64, and, when the
+// correction solves ran on the reduced-precision unit model (ADCGO_QUANT inner=), what
+// that unit was asked to do. Silent for the other drivers.
+func reportDavidson(label string, res lanczos.Result) {
+	if res.Iters == 0 {
+		return
+	}
+	fmt.Fprintf(os.Stderr, "profile %-22s davidson outer=%d float64-columns=%d", label, res.Iters, res.ApplyCols)
+	if in := res.Inner; in.Solves > 0 {
+		fmt.Fprintf(os.Stderr, " | unit columns=%d calls=%d solves=%d fallback=%d time=%.2fs",
+			in.Cols, in.Calls, in.Solves, in.Fallback, res.Timing.Inner.Seconds())
+	}
+	fmt.Fprintln(os.Stderr)
+}
+
+// reportUnit adds what a backend's reduced-precision unit was given, counted in the
+// operator-block products it carried out. Silent for a backend without one, and for one
+// whose unit was not used. The counts are the backend's, hence cumulative over sectors.
+func reportUnit(label string, be backend.Backend) {
+	pb, ok := be.(*photonic.Backend)
+	if !ok {
+		return
+	}
+	if st := pb.UnitStats(); st.Products > 0 {
+		fmt.Fprintf(os.Stderr, "profile %-22s unit %s: block products=%d elements read=%d time in unit=%.2fs (summed over threads)\n",
+			label, pb.Unit().Name(), st.Products, st.Elements, st.Time.Seconds())
+	}
+}
+
 // davidsonOpts assembles the block-Davidson options from the -nroots/-maxdavsp/-maxdavit/
 // -convthr flags. wantFull retains the full Ritz vectors (the SIP-TDM path needs them).
 func davidsonOpts(nroots, maxdavsp, maxdavit int, convthr float64, wantFull bool) lanczos.Options {
@@ -926,7 +957,11 @@ func solveDIPSector(ch *chooser, cfg dipConfig, sp *dip.Space, ints *integrals.S
 		// that would then be emitted as if it had converged.
 		return analyze.Sector{}, errInterrupted
 	}
-	return analyzeDIPSector(label, cfg, sp, res, moData, opts), nil
+	sec := analyzeDIPSector(label, cfg, sp, res, moData, opts)
+	if cfg.profile {
+		reportUnit(label, be)
+	}
+	return sec, nil
 }
 
 // analyzeDIPSector turns a solved sector's Result into an analyze.Sector (pole-strength
@@ -935,6 +970,7 @@ func solveDIPSector(ch *chooser, cfg dipConfig, sp *dip.Space, ints *integrals.S
 func analyzeDIPSector(label string, cfg dipConfig, sp *dip.Space, res lanczos.Result, moData *mo.Data, opts analyze.Options) analyze.Sector {
 	if cfg.profile {
 		reportTiming(label, sp.Size(), sp.MainBlockSize(), res.Timing)
+		reportDavidson(label, res)
 	}
 	var pe *analyze.PopEngine
 	if moData != nil {

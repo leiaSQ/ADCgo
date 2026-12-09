@@ -3,7 +3,7 @@ module github.com/leiaSQ/ADCgo
 go 1.26
 
 require (
-	github.com/leiaSQ/goHPC v0.1.3
+	github.com/leiaSQ/goHPC v0.1.4-0.20261209020157-6916224a3402
 	gonum.org/v1/gonum v0.17.0
 	gonum.org/v1/plot v0.17.0
 )

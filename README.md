@@ -218,6 +218,10 @@ go run ./cmd/adcgo -fcidump testdata/h2o.fcidump -sip -order 4 -core 0 -sym 0 \
     -solver davidson -nroots 8 -convthr 1e-3
 ```
 
+Experimental, branch `mixed-precision`: the correction solves can run on a reduced-precision
+unit (an 8-bit photonic processor, or its software model) while the roots stay float64 —
+[`docs/mixed_precision.md`](docs/mixed_precision.md).
+
 ### `-solver lanczos-lowmem`
 
 The same block-Lanczos band, re-cast to keep only a handful of Krylov panels resident

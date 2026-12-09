@@ -3,11 +3,13 @@ package main
 import (
 	"fmt"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/leiaSQ/goHPC/backend"
+	"github.com/leiaSQ/goHPC/photonic"
 )
 
 // Per-sector backend selection for -backend auto.
@@ -80,7 +82,10 @@ func newChooser(cfgName string, verbose bool, maxGPUs int) (*chooser, error) {
 		return c, nil
 	}
 
-	names := backend.Available()
+	// A backend with a reduced-precision unit is the host backend until a solver switches
+	// its unit on, and constructing one may claim a device: it runs when named, and is not
+	// a candidate here.
+	names := slices.DeleteFunc(backend.Available(), photonic.Registered)
 	if len(names) == 1 {
 		be, err := backend.New(names[0])
 		if err != nil {

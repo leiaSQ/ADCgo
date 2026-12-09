@@ -34,10 +34,13 @@ type Timing struct {
 	Proj  time.Duration // building the projected matrix T
 	Eig   time.Duration // SymEig(T)
 	Back  time.Duration // Ritz back-transform to main-space components
+	// Inner is the time SolveDavidson spent in reduced-precision correction solves
+	// (mixedprec.go); zero for every other driver and whenever those are off.
+	Inner time.Duration
 }
 
 // Total returns the summed phase time.
-func (t Timing) Total() time.Duration { return t.Apply + t.Orth + t.Proj + t.Eig + t.Back }
+func (t Timing) Total() time.Duration { return t.Apply + t.Orth + t.Proj + t.Eig + t.Back + t.Inner }
 
 // Operator is a real-symmetric matrix applied matrix-free on backend-resident
 // vectors, with a distinguished "main" block (its leading MainBlockSize rows)
@@ -80,6 +83,11 @@ type Options struct {
 	NRoots   int     // Davidson: number of lowest roots to converge (≤0 → 1)
 	ConvThr  float64 // Davidson: residual 2-norm threshold in a.u. (0 → 1e-3, theADCcode's convthr)
 	MaxIters int     // Davidson: cap on iterations before giving up (0 → 200)
+	// InnerQuant, when non-nil with Inner > 0, has SolveDavidson solve its correction
+	// equations on the reduced-precision unit model (mixedprec.go) while the basis images
+	// and residuals stay float64. nil takes the configuration from ADCGO_QUANT, which is how
+	// a run selects it; the field exists so a test can.
+	InnerQuant *QuantConfig
 
 	// Checkpoint enables save/resume of the Krylov build across processes. nil (the default)
 	// leaves the drivers bit-for-bit unchanged. Solve honors it via checkpoint.go, and
@@ -221,6 +229,12 @@ type Result struct {
 	FullVecs backend.Mat
 	Residual []float64 // ‖M y_k − θ_k y_k‖ (a.u.); nil for the dense path, which is exact
 	Timing   Timing    // per-phase wall time
+	// Iters and ApplyCols are set by SolveDavidson: its outer iterations and the number of
+	// columns it applied the operator to in float64. Inner counts the work of the
+	// reduced-precision correction solves, zero unless they were on.
+	Iters     int
+	ApplyCols int
+	Inner     InnerStats
 	// Interrupted is set when a checkpointing Solve stopped early on an external Stop
 	// signal (Options.Checkpoint) rather than converging. The other fields are then
 	// unpopulated — a checkpoint was written and the caller should arrange a resume.
