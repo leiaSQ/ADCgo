@@ -638,3 +638,92 @@ func TestResolveOrbitalsWater(t *testing.T) {
 		t.Errorf("qpSpec = %q, want q:0,1:1", cfg.qpSpec)
 	}
 }
+
+// TestFanoFragments checks -fano-fragments against single-root runs: fragment i is the
+// i-th qualifying QMQ root, so its energy and width must be exactly what -fano-nth i
+// gives, the emitted document must be the heaviest fragment's, and the weights must add
+// up to the reported totals.
+func TestFanoFragments(t *testing.T) {
+	d := testFCIDUMP(t)
+	mk := func(out string) fanoConfig {
+		return fanoConfig{
+			sip: sipConfig{solver: "dense", sym: "none", backend: "gonum", order: 2, blocks: 50, out: out},
+			dip: true, spin: dip.Singlet, vacancy: 1, rule: fano.AnyHole, qMin: 0.5,
+			emax: -1, wmin: -1, gmin: -1, engine: "gauss", order: 80,
+		}
+	}
+	read := func(path string) FanoDocument {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc FanoDocument
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		return doc
+	}
+	dir := t.TempDir()
+	cfg := mk(filepath.Join(dir, "frag.json"))
+	cfg.fragments = true
+	if err := runFano(d, cfg); err != nil {
+		t.Fatal(err)
+	}
+	doc := read(cfg.sip.out)
+	if len(doc.Fragments) < 2 {
+		t.Fatalf("want several fragments at qmin 0.5, got %d", len(doc.Fragments))
+	}
+	var wsum, wnone, gsum, wwidth float64
+	heaviest, compared := -1, 0
+	for i, f := range doc.Fragments {
+		wsum += f.Weight
+		if f.Error != "" {
+			wnone += f.Weight
+			continue
+		}
+		gsum += f.Weight * f.WidthMeV
+		wwidth += f.Weight
+		if heaviest < 0 || f.Weight > doc.Fragments[heaviest].Weight {
+			heaviest = i
+		}
+		if compared < 3 {
+			one := mk(filepath.Join(dir, "one.json"))
+			one.nth = i
+			if err := runFano(d, one); err != nil {
+				t.Fatalf("-fano-nth %d: %v", i, err)
+			}
+			s := read(one.sip.out)
+			if s.PhiRoot != f.Root || math.Abs(s.EPhiEV-f.EnergyEV) > 1e-9 ||
+				math.Abs(s.WidthMeV-f.WidthMeV) > 1e-9*math.Max(1, math.Abs(s.WidthMeV)) {
+				t.Errorf("fragment %d: root %d E %.6f Gamma %.6g, but -fano-nth %d gives root %d E %.6f Gamma %.6g",
+					i, f.Root, f.EnergyEV, f.WidthMeV, i, s.PhiRoot, s.EPhiEV, s.WidthMeV)
+			}
+			compared++
+		}
+	}
+	if compared == 0 {
+		t.Fatal("no fragment has a width")
+	}
+	if doc.PhiRoot != doc.Fragments[heaviest].Root {
+		t.Errorf("document is root %d, heaviest fragment with a width is root %d", doc.PhiRoot, doc.Fragments[heaviest].Root)
+	}
+	norm := float64(doc.VacancyRows)
+	if norm < 1 {
+		t.Fatalf("vacancy_rows %d", doc.VacancyRows)
+	}
+	if math.Abs(doc.FragmentWeight-wwidth/norm) > 1e-12 || math.Abs(doc.NoWidthWeight-wnone/norm) > 1e-12 {
+		t.Errorf("weights: fragment_weight %g (want %g), no_width_weight %g (want %g)",
+			doc.FragmentWeight, wwidth/norm, doc.NoWidthWeight, wnone/norm)
+	}
+	if math.Abs(doc.WidthWeightedMeV-gsum/wwidth) > 1e-9*math.Max(1, math.Abs(gsum/wwidth)) {
+		t.Errorf("weighted width %g, want %g", doc.WidthWeightedMeV, gsum/wwidth)
+	}
+	if doc.SolvedWeight < wsum/norm-1e-12 || doc.SolvedWeight > 1+1e-9 {
+		t.Errorf("solved weight %g, fragments hold %g", doc.SolvedWeight, wsum)
+	}
+	bad := mk(filepath.Join(dir, "bad.json"))
+	bad.fragments, bad.nth = true, 1
+	if err := runFano(d, bad); err == nil {
+		t.Error("-fano-fragments with -fano-nth was accepted")
+	}
+}

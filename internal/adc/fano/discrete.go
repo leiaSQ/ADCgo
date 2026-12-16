@@ -110,3 +110,34 @@ func SelectDiscrete(qsp Space, res lanczos.Result, vacancy, nth int, minWeight f
 	return Discrete{}, fmt.Errorf("fano: only %d QMQ root(s) reach weight %g on the vacancy "+
 		"configuration(s) %v, so there is no root number %d", found, minWeight, rows, nth)
 }
+
+// SelectAllDiscrete returns every QMQ root whose squared weight on the vacancy's
+// main-class configurations reaches minWeight, in ascending energy, each as a Discrete
+// of its own, and the vacancy weight summed over ALL solved roots.
+//
+// A vacancy the secular matrix fragments (an inner-valence hole among its shake-up
+// satellites) is several roots sharing the weight, each a decaying state with its own
+// width. SelectDiscrete takes one of them; this is the whole list, which is what a CAP
+// calculation reports as its poles. The total says how much of the vacancy the solved
+// roots hold at all: what is missing from it lies in roots that were not converged.
+func SelectAllDiscrete(qsp Space, res lanczos.Result, vacancy int, minWeight float64) ([]Discrete, float64, error) {
+	var out []Discrete
+	var total float64
+	for nth := 0; ; nth++ {
+		d, err := SelectDiscrete(qsp, res, vacancy, nth, minWeight)
+		if err != nil {
+			if nth == 0 {
+				return nil, 0, err
+			}
+			break
+		}
+		out = append(out, d)
+	}
+	for j := range res.Values {
+		for _, r := range out[0].Rows {
+			c := res.FullVecs.At(r, j)
+			total += c * c
+		}
+	}
+	return out, total, nil
+}

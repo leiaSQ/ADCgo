@@ -214,6 +214,8 @@ var helpTopics = []helpTopic{
 			"",
 			"BASIS REQUIREMENT — what decides whether a run is possible at all. Imaging can only evaluate Gamma(E_Phi) if the 2h1p pseudo-continuum brackets E_Phi, and a 2h1p state sits at eps_a - eps_k - eps_l. What matters is the energy span and level density of the VIRTUAL space near E_Phi, not diffuseness: for Ne 1s (E_Phi ~ 32 E_h) aug-cc-pVTZ tops out at 14.6 E_h and cannot describe the decay at all.",
 			"",
+			"A fragmented vacancy (-fano-fragments). An inner-valence hole is rarely one QMQ root: it is shared with its satellites, and the root with the largest weight may hold a fifth of it. -fano-nth then decides the answer by deciding the state. -fano-fragments computes a width for EVERY root holding at least -fano-qmin of the hole and prints the table (energy, weight, width, flags), the weight-averaged width, the share of the hole in fragments with no width, and the share the solved roots hold at all (raise -fano-qroots until that is near 1). Flags: spread>30% (Stieltjes orders disagree), sum-rule (coupling lost other than to the energy ceiling), edge (E_Phi at the edge of the coupled pseudo-continuum), few-channels (under 40 coupled configurations). -cap (adcgo -h cap) reports the same table from complex poles, with no partition to choose; scripts/fano_cap_referee.py matches the two and says which states disagree.",
+			"",
 			"Two printed diagnostics decide whether a width is trustworthy:",
 			"- coupled channels — how many P configurations carry any coupling. A few tens gives a large Stieltjes spread however good the rest of the pipeline is.",
 			"- sum-rule residual — the pseudo-continuum's total strength against the exact 2pi|g|^2. A large value means the Krylov space was truncated before it captured the coupling; raise -fano-blocks until it closes. An unconverged width can still carry a SMALL error bar, because the Stieltjes orders agree with each other about the wrong density.",
@@ -233,7 +235,7 @@ var helpTopics = []helpTopic{
 			"        -fano-qp 'q:1/e<0:1;q:e<-1.0:1;x:2/@W1:2&2/e<-1.0:0:0;...' -init-atom W1",
 			"    # (&2/e<-1.0:0:0 keeps W1's own 2a1-hole configurations out of the exclusion)",
 		},
-		flags: []string{"fano", "fano-init", "fano-q", "fano-rule", "fano-qp", "fano-scheme", "fano-b-inner", "fano-b-cut", "fano-b-onesite", "fano-b-particle", "fano-b-compact", "fano-c-open", "fano-c-basis", "fano-nth", "fano-qmin", "fano-phi-holes", "fano-phi-tol", "fano-phi-branch", "fano-phi-guess", "fano-phi-save"},
+		flags: []string{"fano", "fano-init", "fano-q", "fano-rule", "fano-qp", "fano-scheme", "fano-b-inner", "fano-b-cut", "fano-b-onesite", "fano-b-particle", "fano-b-compact", "fano-c-open", "fano-c-basis", "fano-nth", "fano-qmin", "fano-fragments", "fano-phi-holes", "fano-phi-tol", "fano-phi-branch", "fano-phi-guess", "fano-phi-save"},
 		see:   []string{"fanotuning", "stieltjes", "order22", "khci"},
 	},
 	{

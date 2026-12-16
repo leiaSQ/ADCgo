@@ -119,6 +119,22 @@ type FanoDocument struct {
 
 	// The pseudo-continuum.
 	CoupledChannels int `json:"coupled_channels"` // P configurations with nonzero g
+
+	// -fano-fragments: every QMQ root holding at least -fano-qmin of the vacancy, each
+	// with its own width. The document's own E_Phi and width are then those of the
+	// heaviest fragment. FragmentWeight is the vacancy weight the listed fragments hold,
+	// SolvedWeight what every solved QMQ root holds, and WidthWeightedMeV the
+	// weight-averaged width over the fragments (WidthReliableMeV over the reliable ones).
+	// The weights here are fractions of the vacancy: sums of the fragments' weights
+	// divided by VacancyRows, the number of main-class rows carrying the hole (1 for -sip).
+	Fragments        []FanoFragment `json:"fragments,omitempty"`
+	FragmentWeight   float64        `json:"fragment_weight,omitempty"`
+	SolvedWeight     float64        `json:"solved_weight,omitempty"`
+	WidthWeightedMeV float64        `json:"width_weighted_mev,omitempty"`
+	WidthReliableMeV float64        `json:"width_reliable_mev,omitempty"`
+	ReliableWeight   float64        `json:"reliable_weight,omitempty"`
+	NoWidthWeight    float64        `json:"no_width_weight,omitempty"`
+	VacancyRows      int            `json:"vacancy_rows,omitempty"`
 	// Decomposition is the ordering decomposition (-fano-decompose): the width each Q
 	// class of |Phi> carries alone, and the interference of each pair.
 	Decomposition []FanoPiece `json:"decomposition,omitempty"`
@@ -142,9 +158,12 @@ type FanoDocument struct {
 	SumGamma       float64   `json:"sum_gamma_hartree2"` // zeroth moment, NOT a width
 	SumRule        float64   `json:"sum_rule_hartree2"`  // 2 pi ||g||^2
 	SumResidual    float64   `json:"sum_rule_residual"`  // (rule - sum)/rule
-	DroppedE       int       `json:"dropped_energy"`
-	DroppedW       int       `json:"dropped_weight"`
-	DroppedG       int       `json:"dropped_gamma"`
+	// CeilingShare is the part of the sum rule above the energy ceiling (-fano-emax[-rel]):
+	// removed on purpose, so it is not evidence of an unconverged pseudo-continuum.
+	CeilingShare float64 `json:"sum_rule_ceiling_share,omitempty"`
+	DroppedE     int     `json:"dropped_energy"`
+	DroppedW     int     `json:"dropped_weight"`
+	DroppedG     int     `json:"dropped_gamma"`
 
 	// The width.
 	WidthMeV      float64 `json:"width_mev"`
@@ -292,6 +311,7 @@ type fanoConfig struct {
 	decompose     bool
 	qMin          float64 // -fano-qmin: minimum |Phi> weight on the vacancy configuration
 	qRoots        int     // -fano-qroots: QMQ roots to converge
+	fragments     bool    // -fano-fragments: a width for every qualifying QMQ root
 	qSolver       string  // -fano-qsolver: solver for QMQ ("" = davidson, or dense when -solver dense)
 	// qConvThr and qMaxDavSp are the QMQ Davidson's residual threshold and subspace cap:
 	// -convthr and -maxdavsp when given, otherwise fanoQConvThr and fanoQMaxDavSp.
@@ -689,6 +709,18 @@ func runFano(d *fcidump.Data, cfg fanoConfig) error {
 		return fmt.Errorf("-dip -fano has no partial widths: channel routing is defined for " +
 			"two-hole final states (SIP) only; drop -mo")
 	}
+	if cfg.fragments {
+		switch {
+		case cfg.phiHoles != nil:
+			return fmt.Errorf("-fano-fragments lists the roots found from the bottom of QMQ; it cannot be combined with -fano-phi-holes")
+		case cfg.imageG != "":
+			return fmt.Errorf("-fano-fragments cannot be combined with -fano-image-g")
+		case cfg.nth != 0:
+			return fmt.Errorf("-fano-fragments takes every qualifying root; drop -fano-nth")
+		case cfg.saveG != "" || cfg.savePseudo != "":
+			return fmt.Errorf("-fano-fragments runs several states; the per-state save flags would be overwritten")
+		}
+	}
 	timing := map[string]string{}
 	stage := func(name string, run func() error) error {
 		t0 := time.Now()
@@ -937,9 +969,13 @@ func runFano(d *fcidump.Data, cfg fanoConfig) error {
 	}
 
 	var (
-		phi    fano.Discrete
-		g      []float64
-		pieces map[string][]float64
+		phi  fano.Discrete
+		g    []float64
+		phis []fano.Discrete // -fano-fragments: every qualifying QMQ root
+		// solvedWeight is the vacancy weight summed over every solved QMQ root, and
+		// topQualifies whether the highest solved root still qualifies (more may lie above).
+		solvedWeight float64
+		topQualifies bool
 	)
 	if cfg.imageG != "" {
 		// -fano-image-g: image a coupling vector made elsewhere (a lock-in double
@@ -1018,6 +1054,12 @@ func runFano(d *fcidump.Data, cfg fanoConfig) error {
 				if phi, err = fano.SelectDiscrete(qsp, res, cfg.vacancy, cfg.nth, cfg.qMin); err != nil {
 					return err
 				}
+				if cfg.fragments {
+					if phis, solvedWeight, err = fano.SelectAllDiscrete(qsp, res, cfg.vacancy, cfg.qMin); err != nil {
+						return err
+					}
+					topQualifies = phis[len(phis)-1].Root == len(res.Values)-1
+				}
 				// An iterative solve stops on -maxdavit or a deflated correction block as
 				// well as on -convthr, so the residual it reached is reported, not assumed.
 				rnorm := func(j int) float64 {
@@ -1057,138 +1099,298 @@ func runFano(d *fcidump.Data, cfg fanoConfig) error {
 		if err != nil {
 			return err
 		}
-		doc.EPhiHartree, doc.EPhiEV = phi.Energy, phi.Energy*hartreeToEV
-		doc.PhiWeight, doc.PhiRoot = phi.Weight, phi.Root
-		doc.PhiClassWeights = fano.ClassWeights(qsp, phi.Vec)
-		fmt.Fprintf(os.Stderr, "adcgo: fano: E_Phi = %.6f Eh = %.4f eV (QMQ root %d, weight %.4f, residual %.2e)\n",
-			phi.Energy, doc.EPhiEV, phi.Root, phi.Weight, doc.PhiResidual)
-
-		// --- The coupling vector, from ONE parent mat-vec. ---
-		err = stage("coupling vector", func() error {
-			pmx, err := fam.matrix(ch, "fano parent", parent)
-			if err != nil {
-				return err
-			}
-			defer pmx.Release()
-			g, err = fano.Coupling(pmx, part, phi, pmx.Backend())
-			if err != nil || !cfg.decompose {
-				return err
-			}
-			// the ordering decomposition: g = sum over Q classes of g_B
-			pieces, err = fano.Decompose(pmx, part, phi, fano.ClassBlocks(qsp), pmx.Backend())
-			return err
-		})
-		if err != nil {
-			return err
-		}
-	}
-	if cfg.saveG != "" {
-		if err := saveCoupling(cfg.saveG, g, phi.Energy); err != nil {
-			return err
-		}
-	}
-	doc.SumRule = fano.SumRule(g)
-	nCoupled, gMax := fano.CoupledChannels(g, 1e-6)
-	doc.CoupledChannels = nCoupled
-	fmt.Fprintf(os.Stderr, "adcgo: fano: %d of %d P configurations carry coupling above 1e-6 of "+
-		"the largest (|g|max = %.4g Eh); 2pi||g||^2 = %.6g Eh^2\n",
-		nCoupled, len(g), gMax, doc.SumRule)
-	if nCoupled < 40 {
-		fmt.Fprintf(os.Stderr, "adcgo: fano: WARNING only %d coupled channels. Stieltjes imaging "+
-			"reconstructs a density from these alone, so the width will carry a large order "+
-			"spread whatever else is right. The count is set by the basis: it is roughly the "+
-			"number of final dication configurations times the discretized continuum orbitals "+
-			"per channel, so a larger/harder virtual space is what increases it.\n", nCoupled)
 	}
 
-	if pieces != nil {
-		if err := imageDecomposition(&doc, cfg, fam, ch, psp, pieces, phi, stage); err != nil {
-			return err
-		}
-	}
-	if cfg.engine != "" && cfg.engine != "eigen" {
-		return runFanoEngine(&doc, cfg, fam, ch, psp, g, phi, timing, stage)
-	}
+	// finish takes one discrete state to its width: the coupling vector (unless g was
+	// loaded by -fano-image-g), the pseudo-continuum and the imaging. It fills doc and
+	// does not emit it, so -fano-fragments can run it once per fragment of the vacancy.
+	finish := func(doc *FanoDocument, phi fano.Discrete, g []float64) error {
+		var pieces map[string][]float64
+		var err error
+		if g == nil {
+			doc.EPhiHartree, doc.EPhiEV = phi.Energy, phi.Energy*hartreeToEV
+			doc.PhiWeight, doc.PhiRoot = phi.Weight, phi.Root
+			doc.PhiClassWeights = fano.ClassWeights(qsp, phi.Vec)
+			fmt.Fprintf(os.Stderr, "adcgo: fano: E_Phi = %.6f Eh = %.4f eV (QMQ root %d, weight %.4f, residual %.2e)\n",
+				phi.Energy, doc.EPhiEV, phi.Root, phi.Weight, doc.PhiResidual)
 
-	// --- PMP: the pseudo-continuum. ---
-	//
-	// Seeded with the most strongly coupled P configurations (the reference's fill_stvc) at
-	// an explicit block width, because P's own main block is a poor choice: under this
-	// partition it holds only the handful of 1h configurations the Q criterion did not
-	// claim, and a Krylov block of one or two needs hundreds of iterations. The width is
-	// nearly free when the operator is matrix-free — one element recompute serves every
-	// column of the block.
-	pBlock := cfg.pBlock
-	if pBlock <= 0 {
-		pBlock = min(64, psp.Size())
-	}
-	blocks := cfg.pBlocks
-	if blocks <= 0 {
-		blocks = cfg.sip.blocks
-	}
-	var ps *fano.Pseudo
-	err = stage(fmt.Sprintf("PMP solve (%d configurations, block width %d)", psp.Size(), pBlock),
-		func() error {
-			lopts := lanczos.Options{
-				MaxBlocks: blocks, WantFull: true,
-				Block:     pBlock,
-				StartRows: fano.StartRows(g, pBlock),
-			}
-			res, pmx, err := solveFanoSpace(ch, "fano PMP", fam, psp, cfg.sip, lopts, true)
-			if err != nil {
+			// --- The coupling vector, from ONE parent mat-vec. ---
+			err = stage("coupling vector", func() error {
+				pmx, err := fam.matrix(ch, "fano parent", parent)
+				if err != nil {
+					return err
+				}
+				defer pmx.Release()
+				g, err = fano.Coupling(pmx, part, phi, pmx.Backend())
+				if err != nil || !cfg.decompose {
+					return err
+				}
+				// the ordering decomposition: g = sum over Q classes of g_B
+				pieces, err = fano.Decompose(pmx, part, phi, fano.ClassBlocks(qsp), pmx.Backend())
 				return err
-			}
-			defer pmx.Release()
-			// The energy ceiling, as a multiple of E_Phi unless given absolutely. Scaling
-			// it is what makes the reference's constant transferable: its purpose is to
-			// drop states far ABOVE the decaying state, which contribute nothing to
-			// Gamma(E_Phi) but dominate the moments the reconstruction is built from, and
-			// "far above" is only meaningful relative to E_Phi.
-			emax := cfg.emax
-			if emax <= 0 && cfg.emaxRel > 0 {
-				emax = cfg.emaxRel * phi.Energy
-				fmt.Fprintf(os.Stderr, "adcgo: fano: energy ceiling %.4g Eh (%.3g x E_Phi)\n",
-					emax, cfg.emaxRel)
-			}
-			ps, err = fano.Widths(psp, res, g, fano.Filter{
-				EMax: emax, MinWeight: cfg.wmin, MinGamma: cfg.gmin, MinGammaRel: cfg.gminRel,
 			})
 			if err != nil {
 				return err
 			}
-			if cfg.savePseudo != "" {
-				if err := writePseudo(cfg.savePseudo, ps, phi.Energy); err != nil {
+		}
+		if cfg.saveG != "" {
+			if err := saveCoupling(cfg.saveG, g, phi.Energy); err != nil {
+				return err
+			}
+		}
+		doc.SumRule = fano.SumRule(g)
+		nCoupled, gMax := fano.CoupledChannels(g, 1e-6)
+		doc.CoupledChannels = nCoupled
+		fmt.Fprintf(os.Stderr, "adcgo: fano: %d of %d P configurations carry coupling above 1e-6 of "+
+			"the largest (|g|max = %.4g Eh); 2pi||g||^2 = %.6g Eh^2\n",
+			nCoupled, len(g), gMax, doc.SumRule)
+		if nCoupled < 40 {
+			fmt.Fprintf(os.Stderr, "adcgo: fano: WARNING only %d coupled channels. Stieltjes imaging "+
+				"reconstructs a density from these alone, so the width will carry a large order "+
+				"spread whatever else is right. The count is set by the basis: it is roughly the "+
+				"number of final dication configurations times the discretized continuum orbitals "+
+				"per channel, so a larger/harder virtual space is what increases it.\n", nCoupled)
+		}
+
+		if pieces != nil {
+			if err := imageDecomposition(doc, cfg, fam, ch, psp, pieces, phi, stage); err != nil {
+				return err
+			}
+		}
+		if cfg.engine != "" && cfg.engine != "eigen" {
+			return runFanoEngine(doc, cfg, fam, ch, psp, g, phi, timing, stage)
+		}
+
+		// --- PMP: the pseudo-continuum. ---
+		//
+		// Seeded with the most strongly coupled P configurations (the reference's fill_stvc) at
+		// an explicit block width, because P's own main block is a poor choice: under this
+		// partition it holds only the handful of 1h configurations the Q criterion did not
+		// claim, and a Krylov block of one or two needs hundreds of iterations. The width is
+		// nearly free when the operator is matrix-free — one element recompute serves every
+		// column of the block.
+		pBlock := cfg.pBlock
+		if pBlock <= 0 {
+			pBlock = min(64, psp.Size())
+		}
+		blocks := cfg.pBlocks
+		if blocks <= 0 {
+			blocks = cfg.sip.blocks
+		}
+		var ps *fano.Pseudo
+		err = stage(fmt.Sprintf("PMP solve (%d configurations, block width %d)", psp.Size(), pBlock),
+			func() error {
+				lopts := lanczos.Options{
+					MaxBlocks: blocks, WantFull: true,
+					Block:     pBlock,
+					StartRows: fano.StartRows(g, pBlock),
+				}
+				res, pmx, err := solveFanoSpace(ch, "fano PMP", fam, psp, cfg.sip, lopts, true)
+				if err != nil {
 					return err
 				}
-			}
-			return imageAndClassify(&doc, cfg, psp, res, ps, phi, nocc)
-		})
-	if err != nil {
+				defer pmx.Release()
+				// The energy ceiling, as a multiple of E_Phi unless given absolutely. Scaling
+				// it is what makes the reference's constant transferable: its purpose is to
+				// drop states far ABOVE the decaying state, which contribute nothing to
+				// Gamma(E_Phi) but dominate the moments the reconstruction is built from, and
+				// "far above" is only meaningful relative to E_Phi.
+				emax := cfg.emax
+				if emax <= 0 && cfg.emaxRel > 0 {
+					emax = cfg.emaxRel * phi.Energy
+					fmt.Fprintf(os.Stderr, "adcgo: fano: energy ceiling %.4g Eh (%.3g x E_Phi)\n",
+						emax, cfg.emaxRel)
+				}
+				ps, err = fano.Widths(psp, res, g, fano.Filter{
+					EMax: emax, MinWeight: cfg.wmin, MinGamma: cfg.gmin, MinGammaRel: cfg.gminRel,
+				})
+				if err != nil {
+					return err
+				}
+				if cfg.savePseudo != "" {
+					if err := writePseudo(cfg.savePseudo, ps, phi.Energy); err != nil {
+						return err
+					}
+				}
+				return imageAndClassify(doc, cfg, psp, res, ps, phi, nocc)
+			})
+		if err != nil {
+			return err
+		}
+		doc.States = len(ps.Energy)
+		doc.SumGamma, doc.SumResidual = ps.SumGamma, ps.Residual()
+		if ps.SumRule > 0 {
+			doc.CeilingShare = ps.LostEnergy / ps.SumRule
+		}
+		doc.DroppedE, doc.DroppedW, doc.DroppedG = ps.DroppedEnergy, ps.DroppedWeight, ps.DroppedGamma
+		doc.PDecay = ps.DecayRows
+		doc.Timing = timing
+		fmt.Fprintf(os.Stderr, "adcgo: fano: %s\n", ps)
+		fmt.Fprintf(os.Stderr, "adcgo: fano: gamma removed by the cuts: energy %.3g, weight %.3g, "+
+			"gamma floor %.3g (threshold %.3g) of 2pi||g||^2 = %.3g Eh^2\n",
+			ps.LostEnergy, ps.LostWeight, ps.LostToGamma, ps.GammaThreshold, ps.SumRule)
+		// The sum-rule residual is the one number that says whether the pseudo-continuum
+		// actually sampled the coupling. It is exactly zero for a complete basis, so anything
+		// large means the Krylov space was truncated before it captured the coupling — and an
+		// unconverged width can still look perfectly reasonable, with a small Stieltjes spread,
+		// because the orders agree with each other about the wrong density.
+		if r := ps.Residual(); r > 0.02 {
+			fmt.Fprintf(os.Stderr, "adcgo: fano: WARNING the pseudo-continuum captures only %.1f%% "+
+				"of the sum rule 2pi||g||^2 (residual %.1f%%). The width below is NOT converged. "+
+				"Raise -fano-blocks (the Krylov space is %d blocks of %d) or loosen -fano-wmin; "+
+				"%.3g of %.3g Eh^2 was carried off by the cuts.\n",
+				100*(1-r), 100*r, blocks, pBlock, ps.LostGamma, ps.SumRule)
+		}
+		fmt.Fprintf(os.Stderr, "adcgo: fano: Gamma = %.4f +/- %.4f meV, tau = %.4g fs\n",
+			doc.WidthMeV, doc.WidthSigmaMeV, doc.LifetimeFS)
+		return nil
+	}
+
+	if cfg.fragments {
+		return runFanoFragments(doc, cfg, phis, solvedWeight, topQualifies, finish)
+	}
+	if err := finish(&doc, phi, g); err != nil {
 		return err
 	}
-	doc.States = len(ps.Energy)
-	doc.SumGamma, doc.SumResidual = ps.SumGamma, ps.Residual()
-	doc.DroppedE, doc.DroppedW, doc.DroppedG = ps.DroppedEnergy, ps.DroppedWeight, ps.DroppedGamma
-	doc.PDecay = ps.DecayRows
-	doc.Timing = timing
-	fmt.Fprintf(os.Stderr, "adcgo: fano: %s\n", ps)
-	fmt.Fprintf(os.Stderr, "adcgo: fano: gamma removed by the cuts: energy %.3g, weight %.3g, "+
-		"gamma floor %.3g (threshold %.3g) of 2pi||g||^2 = %.3g Eh^2\n",
-		ps.LostEnergy, ps.LostWeight, ps.LostToGamma, ps.GammaThreshold, ps.SumRule)
-	// The sum-rule residual is the one number that says whether the pseudo-continuum
-	// actually sampled the coupling. It is exactly zero for a complete basis, so anything
-	// large means the Krylov space was truncated before it captured the coupling — and an
-	// unconverged width can still look perfectly reasonable, with a small Stieltjes spread,
-	// because the orders agree with each other about the wrong density.
-	if r := ps.Residual(); r > 0.02 {
-		fmt.Fprintf(os.Stderr, "adcgo: fano: WARNING the pseudo-continuum captures only %.1f%% "+
-			"of the sum rule 2pi||g||^2 (residual %.1f%%). The width below is NOT converged. "+
-			"Raise -fano-blocks (the Krylov space is %d blocks of %d) or loosen -fano-wmin; "+
-			"%.3g of %.3g Eh^2 was carried off by the cuts.\n",
-			100*(1-r), 100*r, blocks, pBlock, ps.LostGamma, ps.SumRule)
+	return emitJSON(doc, cfg.sip.out)
+}
+
+// FanoFragment is one fragment of the vacancy under -fano-fragments: a QMQ root, its
+// share of the vacancy and its own width.
+type FanoFragment struct {
+	Root            int     `json:"root"`
+	EnergyEV        float64 `json:"energy_ev"`
+	Weight          float64 `json:"weight"`
+	WidthMeV        float64 `json:"width_mev"`
+	WidthSigmaMeV   float64 `json:"width_sigma_mev"`
+	LifetimeFS      float64 `json:"lifetime_fs"`
+	CoupledChannels int     `json:"coupled_channels"`
+	SumResidual     float64 `json:"sum_rule_residual"`
+	CeilingShare    float64 `json:"sum_rule_ceiling_share,omitempty"`
+	// Flags names what makes this width untrustworthy; empty = none of the checks fired.
+	// "no-width" marks a fragment whose width could not be imaged at all (Error says why).
+	Flags []string `json:"flags,omitempty"`
+	Error string   `json:"error,omitempty"`
+}
+
+func countTrue(b []bool) (n int) {
+	for _, v := range b {
+		if v {
+			n++
+		}
 	}
-	fmt.Fprintf(os.Stderr, "adcgo: fano: Gamma = %.4f +/- %.4f meV, tau = %.4g fs\n",
-		doc.WidthMeV, doc.WidthSigmaMeV, doc.LifetimeFS)
+	return n
+}
+
+// fragmentFlags applies the run's own diagnostics to one fragment's document.
+func fragmentFlags(d *FanoDocument) []string {
+	var f []string
+	if a := math.Abs(d.WidthMeV); a == 0 || d.WidthSigmaMeV > 0.3*a {
+		f = append(f, "spread>30%")
+	}
+	// the sum-rule loss that is NOT the deliberate energy ceiling
+	if d.SumResidual-d.CeilingShare > 0.02 {
+		f = append(f, "sum-rule")
+	}
+	if d.StieltjesBelow+d.StieltjesAbove > 0 {
+		f = append(f, "edge")
+	}
+	if d.CoupledChannels < 40 {
+		f = append(f, "few-channels")
+	}
+	return f
+}
+
+// runFanoFragments is -fano-fragments: one width per QMQ root that holds at least
+// -fano-qmin of the vacancy, instead of the width of a single chosen |Phi>. It is the
+// Fano counterpart of the -cap candidates table: when the secular matrix splits the
+// hole over several states, no single root is "the" decaying state, and which one
+// -fano-nth picks decides the answer. The emitted document is the heaviest fragment's,
+// with the table and the weight-averaged width added.
+func runFanoFragments(base FanoDocument, cfg fanoConfig, phis []fano.Discrete, solved float64,
+	topQualifies bool, finish func(*FanoDocument, fano.Discrete, []float64) error) error {
+
+	if len(phis) == 0 {
+		return fmt.Errorf("-fano-fragments: no qualifying QMQ root")
+	}
+	docs := make([]FanoDocument, len(phis))
+	frags := make([]FanoFragment, len(phis))
+	heaviest := -1
+	var wSum, gSum, wRel, gRel, wNone float64
+	failed := make([]bool, len(phis))
+	for i, phi := range phis {
+		fmt.Fprintf(os.Stderr, "adcgo: fano: --- fragment %d of %d: QMQ root %d, %.4f eV, weight %.4f ---\n",
+			i+1, len(phis), phi.Root, phi.Energy*hartreeToEV, phi.Weight)
+		docs[i] = base
+		if err := finish(&docs[i], phi, nil); err != nil {
+			// A fragment whose width cannot be imaged (typically E_Phi below the coupled
+			// pseudo-continuum: a closed state) is part of the answer, not a failed run.
+			fmt.Fprintf(os.Stderr, "adcgo: fano: fragment %d (QMQ root %d) has no width: %v\n", i+1, phi.Root, err)
+			frags[i] = FanoFragment{Root: phi.Root, EnergyEV: phi.Energy * hartreeToEV, Weight: phi.Weight,
+				CoupledChannels: docs[i].CoupledChannels, Flags: []string{"no-width"}, Error: err.Error()}
+			wNone += phi.Weight
+			failed[i] = true
+			continue
+		}
+		d := &docs[i]
+		frags[i] = FanoFragment{Root: phi.Root, EnergyEV: d.EPhiEV, Weight: phi.Weight,
+			WidthMeV: d.WidthMeV, WidthSigmaMeV: d.WidthSigmaMeV, LifetimeFS: d.LifetimeFS,
+			CoupledChannels: d.CoupledChannels, SumResidual: d.SumResidual, CeilingShare: d.CeilingShare,
+			Flags: fragmentFlags(d)}
+		wSum += phi.Weight
+		gSum += phi.Weight * d.WidthMeV
+		if len(frags[i].Flags) == 0 {
+			wRel += phi.Weight
+			gRel += phi.Weight * d.WidthMeV
+		}
+		if heaviest < 0 || phi.Weight > phis[heaviest].Weight {
+			heaviest = i
+		}
+	}
+	if heaviest < 0 {
+		return fmt.Errorf("-fano-fragments: none of the %d fragments has a width (see the messages above); "+
+			"the vacancy does not decay in this basis and partition", len(phis))
+	}
+	// The vacancy is one main-class row for single ionization and several for -dip/-khci
+	// (every main configuration carrying the hole), so the shares are of that row count.
+	norm := float64(len(phis[0].Rows))
+	wSumRaw := wSum
+	wSum, wRel, wNone, solved = wSum/norm, wRel/norm, wNone/norm, solved/norm
+	doc := docs[heaviest]
+	doc.NoWidthWeight, doc.VacancyRows = wNone, len(phis[0].Rows)
+	doc.Fragments, doc.FragmentWeight, doc.SolvedWeight = frags, wSum, solved
+	doc.WidthWeightedMeV = gSum / wSumRaw
+	if wRel > 0 {
+		doc.WidthReliableMeV, doc.ReliableWeight = gRel/(wRel*norm), wRel
+	}
+	fmt.Fprintf(os.Stderr, "adcgo: fano: vacancy fragments (weight >= %g):\n", cfg.qMin)
+	fmt.Fprintf(os.Stderr, "adcgo: fano:   root   E (eV)   weight   Gamma (meV)     +/-   flags\n")
+	for _, f := range frags {
+		fmt.Fprintf(os.Stderr, "adcgo: fano:   %4d  %8.4f  %6.4f  %11.4f  %8.4f  %s\n",
+			f.Root, f.EnergyEV, f.Weight, f.WidthMeV, f.WidthSigmaMeV, strings.Join(f.Flags, ","))
+	}
+	fmt.Fprintf(os.Stderr, "adcgo: fano: weight-averaged Gamma = %.4f meV over %.3f of the vacancy "+
+		"(%d of %d fragments); the solved QMQ roots hold %.3f in all\n", doc.WidthWeightedMeV, wSum,
+		len(frags)-countTrue(failed), len(frags), solved)
+	if wNone > 0 {
+		fmt.Fprintf(os.Stderr, "adcgo: fano: %.3f of the vacancy is in fragments with no width (not decaying, "+
+			"or outside the pseudo-continuum)\n", wNone)
+	}
+	if wRel > 0 && wRel < wSum {
+		fmt.Fprintf(os.Stderr, "adcgo: fano: over the unflagged fragments only: %.4f meV over %.3f\n",
+			doc.WidthReliableMeV, wRel)
+	}
+	if wRel == 0 {
+		fmt.Fprintf(os.Stderr, "adcgo: fano: WARNING every fragment is flagged; no width here is reliable\n")
+	}
+	if topQualifies {
+		fmt.Fprintf(os.Stderr, "adcgo: fano: WARNING the highest solved QMQ root still qualifies: "+
+			"more fragments may lie above it. Raise -fano-qroots.\n")
+	}
+	if solved < 0.8 {
+		fmt.Fprintf(os.Stderr, "adcgo: fano: WARNING the solved QMQ roots hold only %.2f of the vacancy; "+
+			"the rest is in roots not converged (raise -fano-qroots) or below -fano-qmin\n", solved)
+	}
 	return emitJSON(doc, cfg.sip.out)
 }
 
@@ -1349,7 +1551,7 @@ func runFanoEngine(doc *FanoDocument, cfg fanoConfig, fam fanoFamily, ch *choose
 	}
 	fmt.Fprintf(os.Stderr, "adcgo: fano: Gamma = %.6g +/- %.3g meV (%s engine), tau = %.4g fs\n",
 		doc.WidthMeV, doc.WidthSigmaMeV, cfg.engine, doc.LifetimeFS)
-	return emitJSON(*doc, cfg.sip.out)
+	return nil
 }
 
 // stieltjesOptions assembles the imaging options from the flags.
