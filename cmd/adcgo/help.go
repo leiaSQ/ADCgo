@@ -320,6 +320,26 @@ var helpTopics = []helpTopic{
 		see:   []string{"fano"},
 	},
 
+	{
+		key:     "cap",
+		aliases: []string{"cap-adc", "resonance"},
+		title:   "CAP-ADC — decay widths as complex poles, the independent check of -fano",
+		usage:   []string{"adcgo -fcidump F -mo F.mo.json -sip -order 2 -cap -cap-init @SITE.k"},
+		body: []string{
+			"A box complex absorbing potential W, zero inside the molecule and quadratic outside, is added to the secular matrix: H(eta) = M - i*eta*W. A decaying state is an eigenvalue E_r - i*Gamma/2 that stops moving in eta; -cap sweeps eta, follows every eigenvalue by eigenvector overlap, and reports the pole that carries the vacancy at the minimum of |eta dE/d eta|.",
+			"",
+			"Nothing has to be chosen: no Q/P partition, no open channels, no |Phi> among bound-space roots. That is what makes it a check of -fano, whose width depends on all three.",
+			"",
+			"- The basis must hold continuum-like functions OUTSIDE the box (KBJ sets on ghost centres); without them no trajectory stabilizes and the run says so.",
+			"- A hole that the secular matrix itself fragments (inner valence) gives several poles, each with its own width: the candidates list reports them with their share of the vacancy.",
+			"- The control for any width: the same run on the isolated monomer in the same basis must give no stabilized pole.",
+			"- The CAP integrals come from the dump: add a &cap section (pad or box, bohr) to the input of dump_fcidump.py.",
+			"- Build with -tags caplapack to use LAPACK for the complex solve; the default pure-Go solver is some 50 times slower.",
+		},
+		flags: []string{"cap", "cap-init", "cap-nmax", "cap-window", "cap-eta"},
+		see:   []string{"fano", "sip"},
+	},
+
 	// --------------------------------------------------------------- solvers
 	{
 		key:     "solver",

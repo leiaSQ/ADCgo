@@ -275,8 +275,15 @@ def dump(cfg):
     args_molden = cfg.resolve(cfg.molden) if getattr(cfg, "molden", None) else None
     if cfg.sidecar:
         side = cfg.resolve(cfg.sidecar)
+        extra = None
+        if getattr(cfg, "cap", False):
+            import cap
+            extra = cap.cap_keys(mol, pad=cap.DEFAULT_PAD if cfg.cap_pad is None else cfg.cap_pad,
+                                 box=cfg.cap_box)
+            print(f"box CAP: half-lengths {extra['cap_box']} bohr about {extra['cap_centre']} "
+                  f"(overlap check {extra['cap_overlap_check']:.1e})")
         doc = fcidump_common.write_sidecar(side, mol, mo_side, mf.get_ovlp(),
-                                           dm=mf.make_rdm1(), labels=labels)
+                                           dm=mf.make_rdm1(), labels=labels, extra=extra)
         print(f"wrote {side}  nAO={doc['nao']} atoms={doc['atom_names']} "
               f"dipole_origin={doc['dip_origin']}")
 

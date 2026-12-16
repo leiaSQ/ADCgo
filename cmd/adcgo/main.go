@@ -139,6 +139,11 @@ func main() {
 
 	adc22 := flag.String("adc22", "f", "-order 22 variant (Kolorenc & Averbukh, JCP 152, 214107 (2020), Table I): f = full, the paper's recommendation and the only variant that gets double Auger right; x = drops the second-order 1h/2h1p coupling; m = also drops the first-order 3h2p/3h2p block, leaving it diagonal. m and x are documented to overshoot decay widths by ~14% and ~24%, so they are diagnostics rather than production settings")
 	isrSel := flag.String("isr", "", "solve a GENERATED ISR secular matrix (internal/adc/isrgen) as VARIANT:SCHEME, e.g. dip:adc2x or ip:adc22f, applied matrix-free as tensor contractions on a k-hole space of one Ms sector: one sector per multiplicity (-spin both|singlet,triplet,...), each a block Lanczos from its pure-spin main-class vectors. -khci-maxclass/-khci-twoms shape the space; -solver lanczos|dense; -backend gonum|cuda. Detail: adcgo -h isr")
+	doCAP := flag.Bool("cap", false, "find the decaying state of one vacancy as a complex pole of the SIP secular matrix with a box complex absorbing potential, H(eta) = M - i*eta*W, and report its energy and width: an independent check of -fano that needs no Q/P partition and no choice of |Phi>. Needs -sip -order 2|3, -cap-init, and -mo with CAP integrals (a &cap section in the dump input)")
+	capInit := flag.String("cap-init", "", "-cap: the initially ionized orbital, a 0-based occupied index or @SITE.k (as -fano-init)")
+	capNMax := flag.Int("cap-nmax", 600, "-cap: number of secular eigenstates the CAP is projected on, the ones nearest the centre of the vacancy's strength (every state when the sector is smaller). The complex solve costs the cube of this")
+	capWindow := flag.String("cap-window", "", "-cap: explicit energy window lo,hi in hartree for the projection, instead of -cap-nmax")
+	capEta := flag.String("cap-eta", "1e-7,1e-1,73", "-cap: CAP strengths swept, as min,max,n on a logarithmic grid")
 	doFano := flag.Bool("fano", false, "compute an electronic decay width (Auger, ICD, ETMD and their double counterparts) by the Fano/Feshbach method with Stieltjes imaging, instead of a spectrum. Needs -fano-init and one of: -sip with an -order of 2 (Fano-ADC(2)x), 3, or 22 (Fano-ADC(2,2)), where the vacancy fixes the target irrep; -dip (DIP-ADC(2), one -spin and one -sym sector); or -khci K (k-hole CI; one -sym sector)")
 	fanoInit := flag.String("fano-init", "", "-fano: the initially ionized orbital, a 0-based occupied index or @SITE.k (the k-th lowest occupied orbital whose largest population is on -group site or sidecar atom SITE; needs -mo). It defines both the discrete state |Phi> (selected from the QMQ spectrum by its weight on this orbital's 1h configuration) and, by default, the Q subspace. Every -fano orbital list (-fano-q, -fano-qp, -fano-phi-holes) also takes @SITE (all of a site's occupied orbitals), @SITE.k, and the energy windows e<X / e>X (hartree)")
 	fanoQ := flag.String("fano-q", "", "-fano: the Q (bound) orbital set as comma-separated 0-based occupied indices. Empty = just -fano-init, which with the default -fano-rule any is the Auger criterion: Q is every configuration still carrying the initial hole, P every one that has filled it. For interatomic decay name the whole donor subunit's orbitals and use -fano-rule all")
@@ -649,6 +654,32 @@ func main() {
 			os.Exit(2)
 		}
 		cfg.variant = variant
+
+		if *doCAP {
+			ccfg := capConfig{sip: cfg, vacancySpec: *capInit, sites: groups.sites, nmax: *capNMax}
+			if *capInit == "" {
+				fmt.Fprintln(os.Stderr, "adcgo: -cap needs -cap-init")
+				os.Exit(2)
+			}
+			var err error
+			if ccfg.etaMin, ccfg.etaMax, ccfg.nEta, err = parseCapEta(*capEta); err != nil {
+				fmt.Fprintln(os.Stderr, "adcgo:", err)
+				os.Exit(2)
+			}
+			if *capWindow != "" {
+				if ccfg.window, err = parseCapWindow(*capWindow); err != nil {
+					fmt.Fprintln(os.Stderr, "adcgo:", err)
+					os.Exit(2)
+				}
+				ccfg.hasWindow = true
+			}
+			if err := runCAP(d, ccfg); err != nil {
+				fmt.Fprintln(os.Stderr, "adcgo:", err)
+				os.Exit(1)
+			}
+			signOff()
+			return
+		}
 
 		if *doFano {
 			fcfg, err := makeFano(cfg, variant)

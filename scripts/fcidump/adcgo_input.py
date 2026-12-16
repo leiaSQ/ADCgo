@@ -38,6 +38,9 @@ Grammar (``#`` starts a comment; blank lines ignored):
       unit   angstrom            # optional, default angstrom
       file   env.charges         # optional: lines "q x y z" ('#' comments)
       -0.834  1.20 0.00 3.10     # inline: q x y z
+    &cap                         # optional: box CAP integrals in the sidecar (cap.py), for adcgo -cap
+      pad 3.0                    #   box = extent of the real nuclei + pad bohr per axis (default)
+      box 6.0 6.0 9.0            #   or explicit half-lengths in bohr (about the centre of nuclear charge)
     &orbitals                    # optional: rotated MO basis (orbitals.py)
       scheme        localized    # canonical (default) | localized | fragment
       fragments     D:1-3 A:4-6  # scheme fragment: NAME:atoms (1-based, a-b ranges), space-separated
@@ -118,6 +121,10 @@ class Config:
     # point charges: [(q, x, y, z)], coordinates in charges_unit
     charges: list = field(default_factory=list)
     charges_unit: str = "angstrom"
+    # box CAP (cap.py): written to the sidecar when the &cap section is present
+    cap: bool = False
+    cap_pad: float = None
+    cap_box: list = None
     # orbital scheme
     orbitals: str = "canonical"
     fragments: list = field(default_factory=list)  # scheme fragment: [(name, [0-based atoms])]
@@ -170,6 +177,8 @@ def parse_input_file(path):
             continue
         if line.lstrip().startswith("&"):
             section = line.strip()[1:].lower()
+            if section == "cap":
+                cfg.cap = True      # a bare &cap takes the default box
             continue
         if section is None:
             raise ValueError(f"key/value before any &section: {line!r}")
@@ -275,6 +284,17 @@ def _apply(cfg, section, key, val):
             cfg.charges.extend(read_charges(cfg.resolve(val)))
         else:
             cfg.charges.append(_charge_line(f"{key} {val}", "&charges"))
+    elif section == "cap":
+        cfg.cap = True
+        if key == "pad":
+            cfg.cap_pad = float(val)
+        elif key == "box":
+            box = [float(x) for x in val.split()]
+            if len(box) != 3 or min(box) <= 0:
+                raise ValueError(f"&cap box {val!r}: want three positive half-lengths in bohr")
+            cfg.cap_box = box
+        else:
+            raise ValueError(f"unknown &cap key {key!r}")
     elif section == "orbitals":
         if key == "scheme":
             if val not in ("canonical", "localized", "fragment"):

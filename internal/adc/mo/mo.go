@@ -41,6 +41,14 @@ type Data struct {
 	// active space.
 	SCFDip [3]float64
 
+	// HasCAP reports whether the box-CAP keys were present (scripts/fcidump/cap.py).
+	// CapMO = Cᵀ·cap_ao·C is the quadratic box CAP W in the MO basis, formed at load;
+	// CapBox are the box half-lengths and CapCentre its centre (bohr).
+	HasCAP    bool
+	CapMO     backend.Mat
+	CapBox    [3]float64
+	CapCentre [3]float64
+
 	// Orbital labels (scripts/fcidump/orbitals.py). HasLabels reports whether the
 	// group was present; it arrives all-or-none like the dipole keys.
 	//
@@ -91,6 +99,10 @@ type sidecar struct {
 	AtomCoords  [][]float64   `json:"atom_coords"`
 	AtomCharges []float64     `json:"atom_charges"`
 	SCFDip      []float64     `json:"scf_dip"`
+
+	CapAO     [][]float64 `json:"cap_ao"`
+	CapBox    []float64   `json:"cap_box"`
+	CapCentre []float64   `json:"cap_centre"`
 
 	OrbKind   []string `json:"orb_kind"`
 	OrbAtom   []int    `json:"orb_atom"`
@@ -150,7 +162,32 @@ func ReadFile(path string) (*Data, error) {
 	if err := d.readLabels(&s); err != nil {
 		return nil, err
 	}
+	if err := d.readCAP(&s, flat); err != nil {
+		return nil, err
+	}
 	return d, nil
+}
+
+// readCAP decodes the optional box-CAP group (cap_ao, cap_box, cap_centre), all or none.
+func (d *Data) readCAP(s *sidecar, flat func([][]float64, int, int) (backend.Mat, error)) error {
+	if s.CapAO == nil && s.CapBox == nil && s.CapCentre == nil {
+		return nil
+	}
+	if s.CapAO == nil || len(s.CapBox) != 3 || len(s.CapCentre) != 3 {
+		return fmt.Errorf("mo: sidecar has a partial CAP group (cap_ao, cap_box[3], cap_centre[3]); it must have all or none")
+	}
+	if len(s.CapAO) != d.NAO {
+		return fmt.Errorf("mo: cap_ao has %d rows, want nao=%d", len(s.CapAO), d.NAO)
+	}
+	m, err := flat(s.CapAO, d.NAO, d.NAO)
+	if err != nil {
+		return err
+	}
+	d.CapMO = TransformMO(m, d.C)
+	copy(d.CapBox[:], s.CapBox)
+	copy(d.CapCentre[:], s.CapCentre)
+	d.HasCAP = true
+	return nil
 }
 
 // readLabels decodes the optional orbital-label group (orb_kind, orb_atom,
