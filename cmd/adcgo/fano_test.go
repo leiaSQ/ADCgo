@@ -727,3 +727,65 @@ func TestFanoFragments(t *testing.T) {
 		t.Error("-fano-fragments with -fano-nth was accepted")
 	}
 }
+
+// TestFanoFragmentsInterior: -fano-fragments with -fano-phi-holes gives one fragment per
+// converged interior branch, each equal to the -fano-phi-branch run of the same rank.
+func TestFanoFragmentsInterior(t *testing.T) {
+	d, err := fcidump.ReadFile("../../testdata/khci/he3_ghost.fcidump")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	base := func(out string) fanoConfig {
+		return fanoConfig{
+			sip: sipConfig{solver: "dense", sym: "none", backend: "gonum", blocks: 50,
+				moPath: "../../testdata/khci/he3_ghost.mo.json", out: filepath.Join(dir, out)},
+			khci: 2, khciTwoMs: 0, khciMaxFree: 1, khciCSR: 1 << 30,
+			vacancy: 0, qpSpec: "p: charge He1=1,He2=1,He3=1 & free=1",
+			phiHoles: []int{0, 0}, phiTol: 1e-10, emax: -1, wmin: -1, gmin: -1,
+			engine: "gauss", order: 100, atEV: 3.5 * hartreeToEV,
+		}
+	}
+	read := func(out string) FanoDocument {
+		raw, err := os.ReadFile(filepath.Join(dir, out))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc FanoDocument
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		return doc
+	}
+	c := base("frag.json")
+	c.fragments = true
+	if err := runFano(d, c); err != nil {
+		t.Fatal(err)
+	}
+	doc := read("frag.json")
+	if len(doc.Fragments) == 0 {
+		t.Fatal("no fragments")
+	}
+	t.Logf("%d interior branch(es)", len(doc.Fragments))
+	for i, f := range doc.Fragments {
+		if f.Branch != i || f.Root != -1 {
+			t.Errorf("fragment %d: branch %d root %d", i, f.Branch, f.Root)
+		}
+		one := base("one.json")
+		one.phiBranch = i
+		if err := runFano(d, one); err != nil {
+			t.Fatalf("-fano-phi-branch %d: %v", i, err)
+		}
+		s := read("one.json")
+		if math.Abs(s.EPhiEV-f.EnergyEV) > 1e-7 || math.Abs(s.PhiWeight-f.Weight) > 1e-7 ||
+			math.Abs(s.WidthMeV-f.WidthMeV) > 1e-6*math.Max(1e-9, math.Abs(s.WidthMeV)) {
+			t.Errorf("fragment %d: E %.8f w %.6f Gamma %.8g, but -fano-phi-branch %d gives E %.8f w %.6f Gamma %.8g",
+				i, f.EnergyEV, f.Weight, f.WidthMeV, i, s.EPhiEV, s.PhiWeight, s.WidthMeV)
+		}
+	}
+	bad := base("bad.json")
+	bad.fragments, bad.phiBranch = true, 1
+	if err := runFano(d, bad); err == nil {
+		t.Error("-fano-fragments with -fano-phi-branch was accepted")
+	}
+}

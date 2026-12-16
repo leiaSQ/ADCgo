@@ -711,8 +711,8 @@ func runFano(d *fcidump.Data, cfg fanoConfig) error {
 	}
 	if cfg.fragments {
 		switch {
-		case cfg.phiHoles != nil:
-			return fmt.Errorf("-fano-fragments lists the roots found from the bottom of QMQ; it cannot be combined with -fano-phi-holes")
+		case cfg.phiHoles != nil && (cfg.phiBranch != 0 || cfg.phiGuess != "" || cfg.phiSave != ""):
+			return fmt.Errorf("-fano-fragments with -fano-phi-holes takes every converged branch; drop -fano-phi-branch, -fano-phi-guess and -fano-phi-save")
 		case cfg.imageG != "":
 			return fmt.Errorf("-fano-fragments cannot be combined with -fano-image-g")
 		case cfg.nth != 0:
@@ -976,6 +976,7 @@ func runFano(d *fcidump.Data, cfg fanoConfig) error {
 		// topQualifies whether the highest solved root still qualifies (more may lie above).
 		solvedWeight float64
 		topQualifies bool
+		phiMeta      []fano.InteriorResult // -fano-fragments -fano-phi-holes: per branch
 	)
 	if cfg.imageG != "" {
 		// -fano-image-g: image a coupling vector made elsewhere (a lock-in double
@@ -1023,6 +1024,27 @@ func runFano(d *fcidump.Data, cfg fanoConfig) error {
 				}
 				phi = ir.Discrete
 				doc.PhiBranch, doc.PhiGuessOverlap = ir.Branch, ir.GuessOverlap
+				if cfg.fragments {
+					// Every converged interior candidate is a decaying state of its own
+					// (charge resonance splits the target configuration between them), so
+					// each branch is taken to convergence exactly as -fano-phi-branch k
+					// would, instead of asking which one is "the" state.
+					phis, phiMeta = []fano.Discrete{ir.Discrete}, []fano.InteriorResult{ir}
+					solvedWeight = ir.Discrete.Weight
+					for k := 1; k <= len(ir.Alternatives); k++ {
+						fmt.Fprintf(os.Stderr, "adcgo: fano: -fano-fragments: converging interior branch %d of %d\n",
+							k, len(ir.Alternatives))
+						bk, err := fano.SelectInterior(qsp, qmx, diag, be, fano.InteriorOptions{
+							Targets: targets, Tol: cfg.phiTol, Branch: k,
+							Log: func(s string) { fmt.Fprintf(os.Stderr, "adcgo: fano: %s\n", s) },
+						})
+						if err != nil {
+							return fmt.Errorf("interior branch %d: %w", k, err)
+						}
+						phis, phiMeta = append(phis, bk.Discrete), append(phiMeta, bk)
+						solvedWeight += bk.Discrete.Weight
+					}
+				}
 				if cfg.phiSave != "" {
 					if err := savePhi(cfg.phiSave, phi.Vec); err != nil {
 						return err
@@ -1247,7 +1269,14 @@ func runFano(d *fcidump.Data, cfg fanoConfig) error {
 	}
 
 	if cfg.fragments {
-		return runFanoFragments(doc, cfg, phis, solvedWeight, topQualifies, finish)
+		var prep func(int, *FanoDocument)
+		if phiMeta != nil {
+			prep = func(i int, d *FanoDocument) {
+				m := phiMeta[i]
+				d.PhiBranch, d.PhiResidual, d.PhiLadder, d.PhiConverged = m.Branch, m.Residual, m.Ladder, m.Converged
+			}
+		}
+		return runFanoFragments(doc, cfg, phis, solvedWeight, topQualifies, prep, finish)
 	}
 	if err := finish(&doc, phi, g); err != nil {
 		return err
@@ -1258,7 +1287,11 @@ func runFano(d *fcidump.Data, cfg fanoConfig) error {
 // FanoFragment is one fragment of the vacancy under -fano-fragments: a QMQ root, its
 // share of the vacancy and its own width.
 type FanoFragment struct {
+	// Root is the QMQ root (-1 for an interior state, -fano-phi-holes); Branch is the
+	// fragment's rank, the value -fano-nth (or -fano-phi-branch) would take to get it alone.
 	Root            int     `json:"root"`
+	Branch          int     `json:"branch"`
+	PhiResidual     float64 `json:"phi_residual,omitempty"`
 	EnergyEV        float64 `json:"energy_ev"`
 	Weight          float64 `json:"weight"`
 	WidthMeV        float64 `json:"width_mev"`
@@ -1308,7 +1341,7 @@ func fragmentFlags(d *FanoDocument) []string {
 // -fano-nth picks decides the answer. The emitted document is the heaviest fragment's,
 // with the table and the weight-averaged width added.
 func runFanoFragments(base FanoDocument, cfg fanoConfig, phis []fano.Discrete, solved float64,
-	topQualifies bool, finish func(*FanoDocument, fano.Discrete, []float64) error) error {
+	topQualifies bool, prep func(int, *FanoDocument), finish func(*FanoDocument, fano.Discrete, []float64) error) error {
 
 	if len(phis) == 0 {
 		return fmt.Errorf("-fano-fragments: no qualifying QMQ root")
@@ -1322,18 +1355,21 @@ func runFanoFragments(base FanoDocument, cfg fanoConfig, phis []fano.Discrete, s
 		fmt.Fprintf(os.Stderr, "adcgo: fano: --- fragment %d of %d: QMQ root %d, %.4f eV, weight %.4f ---\n",
 			i+1, len(phis), phi.Root, phi.Energy*hartreeToEV, phi.Weight)
 		docs[i] = base
+		if prep != nil {
+			prep(i, &docs[i])
+		}
 		if err := finish(&docs[i], phi, nil); err != nil {
 			// A fragment whose width cannot be imaged (typically E_Phi below the coupled
 			// pseudo-continuum: a closed state) is part of the answer, not a failed run.
 			fmt.Fprintf(os.Stderr, "adcgo: fano: fragment %d (QMQ root %d) has no width: %v\n", i+1, phi.Root, err)
-			frags[i] = FanoFragment{Root: phi.Root, EnergyEV: phi.Energy * hartreeToEV, Weight: phi.Weight,
+			frags[i] = FanoFragment{Root: phi.Root, Branch: i, EnergyEV: phi.Energy * hartreeToEV, Weight: phi.Weight,
 				CoupledChannels: docs[i].CoupledChannels, Flags: []string{"no-width"}, Error: err.Error()}
 			wNone += phi.Weight
 			failed[i] = true
 			continue
 		}
 		d := &docs[i]
-		frags[i] = FanoFragment{Root: phi.Root, EnergyEV: d.EPhiEV, Weight: phi.Weight,
+		frags[i] = FanoFragment{Root: phi.Root, Branch: i, EnergyEV: d.EPhiEV, Weight: phi.Weight, PhiResidual: d.PhiResidual,
 			WidthMeV: d.WidthMeV, WidthSigmaMeV: d.WidthSigmaMeV, LifetimeFS: d.LifetimeFS,
 			CoupledChannels: d.CoupledChannels, SumResidual: d.SumResidual, CeilingShare: d.CeilingShare,
 			Flags: fragmentFlags(d)}
@@ -1364,14 +1400,16 @@ func runFanoFragments(base FanoDocument, cfg fanoConfig, phis []fano.Discrete, s
 		doc.WidthReliableMeV, doc.ReliableWeight = gRel/(wRel*norm), wRel
 	}
 	fmt.Fprintf(os.Stderr, "adcgo: fano: vacancy fragments (weight >= %g):\n", cfg.qMin)
-	fmt.Fprintf(os.Stderr, "adcgo: fano:   root   E (eV)   weight   Gamma (meV)     +/-   flags\n")
+	fmt.Fprintf(os.Stderr, "adcgo: fano:   branch  root    E (eV)   weight   Gamma (meV)       +/-   flags\n")
 	for _, f := range frags {
-		fmt.Fprintf(os.Stderr, "adcgo: fano:   %4d  %8.4f  %6.4f  %11.4f  %8.4f  %s\n",
-			f.Root, f.EnergyEV, f.Weight, f.WidthMeV, f.WidthSigmaMeV, strings.Join(f.Flags, ","))
+		fmt.Fprintf(os.Stderr, "adcgo: fano:   %6d  %4d  %9.4f  %6.4f  %11.6g  %8.3g  %s\n",
+			f.Branch, f.Root, f.EnergyEV, f.Weight, f.WidthMeV, f.WidthSigmaMeV, strings.Join(f.Flags, ","))
 	}
-	fmt.Fprintf(os.Stderr, "adcgo: fano: weight-averaged Gamma = %.4f meV over %.3f of the vacancy "+
-		"(%d of %d fragments); the solved QMQ roots hold %.3f in all\n", doc.WidthWeightedMeV, wSum,
-		len(frags)-countTrue(failed), len(frags), solved)
+	fmt.Fprintf(os.Stderr, "adcgo: fano: weight-averaged Gamma = %.6g meV over %.3f of the vacancy "+
+		"(%d of %d fragments)\n", doc.WidthWeightedMeV, wSum, len(frags)-countTrue(failed), len(frags))
+	if prep == nil {
+		fmt.Fprintf(os.Stderr, "adcgo: fano: the solved QMQ roots hold %.3f of the vacancy in all\n", solved)
+	}
 	if wNone > 0 {
 		fmt.Fprintf(os.Stderr, "adcgo: fano: %.3f of the vacancy is in fragments with no width (not decaying, "+
 			"or outside the pseudo-continuum)\n", wNone)
@@ -1387,7 +1425,10 @@ func runFanoFragments(base FanoDocument, cfg fanoConfig, phis []fano.Discrete, s
 		fmt.Fprintf(os.Stderr, "adcgo: fano: WARNING the highest solved QMQ root still qualifies: "+
 			"more fragments may lie above it. Raise -fano-qroots.\n")
 	}
-	if solved < 0.8 {
+	if prep != nil {
+		fmt.Fprintf(os.Stderr, "adcgo: fano: interior branches: only candidates with at least half the heaviest "+
+			"target weight are followed, so %.3f is a lower bound on the share that decays this way\n", wSum+wNone)
+	} else if solved < 0.8 {
 		fmt.Fprintf(os.Stderr, "adcgo: fano: WARNING the solved QMQ roots hold only %.2f of the vacancy; "+
 			"the rest is in roots not converged (raise -fano-qroots) or below -fano-qmin\n", solved)
 	}
